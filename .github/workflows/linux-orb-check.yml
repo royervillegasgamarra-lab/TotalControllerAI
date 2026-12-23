@@ -21,8 +21,12 @@ jobs:
       - working-directory: rust-exoskeleton
         if: "!cancelled()"
         run: cargo clippy -p exo-desktop -p exo-mcp --all-targets -- -D warnings
-      - working-directory: rust-exoskeleton
+      - name: Orb and Esc×2 on a Virtual Screen
         if: "!cancelled()"
-        run: ORB_PICTURE=/tmp/orb.png xvfb-run -a -s "-screen 0 1280x800x24" cargo test -p exo-desktop -- --include-ignored --test-threads=1 --nocapture
-      - if: "!cancelled()"
-        run: convert /tmp/orb.png -quality 80 /tmp/orb.jpg && base64 -w 1500 /tmp/orb.jpg | sed 's/^/PIC:/'
+        working-directory: rust-exoskeleton
+        run: |
+          xvfb-run -a -s "-screen 0 1280x800x24" cargo test -p exo-desktop -- --ignored --skip on_wayland --test-threads=1 --nocapture
+          export WAYLAND_DISPLAY=wayland-test
+          cargo test -p exo-desktop -- --ignored on_wayland_without
+          sudo modprobe uinput
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="sudo -E" cargo test -p exo-desktop -- --ignored on_wayland_two

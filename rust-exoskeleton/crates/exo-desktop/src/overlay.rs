@@ -340,21 +340,24 @@ fn hold_for(state: OrbState) -> u64 {
 
 /// While it lives, screenshots do not show the Orb. Windows leaves it out by itself; elsewhere
 /// the Orb hides for a moment.
-pub struct OrbUnseen(#[cfg(target_os = "linux")] Option<crate::orb_window::Unseen>);
+pub struct OrbUnseen {
+    #[cfg(target_os = "linux")]
+    _hidden: Option<crate::orb_window::Unseen>,
+}
 
 pub fn orb_unseen(at_most_ms: u64) -> OrbUnseen {
     #[cfg(target_os = "linux")]
     {
-        OrbUnseen(
-            orb_enabled()
+        OrbUnseen {
+            _hidden: orb_enabled()
                 .then(|| crate::orb_window::hide_for(at_most_ms))
                 .flatten(),
-        )
+        }
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = at_most_ms;
-        OrbUnseen()
+        OrbUnseen {}
     }
 }
 

@@ -14,6 +14,7 @@ TotalControllerAI gives LLMs deterministic, low-latency access to local codebase
 
 3. **Physical Kill-Switch & Zero-Leak Privacy Guard (`exo-desktop/src/killswitch.rs`, `exo-core/src/privacy.rs`)**
    - **`Esc×2`** (`< 800 ms`) or **human mouse opposition (`> 45 px`)** aborts desktop actuation immediately, releases held inputs, and flashes Neural Orb v3.3 crimson (`OrbState::Alert`).
+   - On Linux, X11 reports the key. Wayland does not: there `Esc×2` works everywhere only for members of the group `input`, and otherwise `tca_screen_act` says in `emergencyStop` that it is limited. The engine looks only for Escape and keeps no key, but that group lets every program of the user read the keyboard, so joining it is left to the user.
    - Hard-blocks reading, editing, searching, or checkpointing `.env`, `.env.local`, `.env.production`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `credentials.json`, `mcp_oauth_tokens.json`, `~/.ssh/*`, and `~/.aws/credentials` (safe templates like `.env.example` remain readable).
    - Redacts inline secret tokens (`Bearer `, `sk-`, `sk-proj-`, `sk-ant-`, `ghp_`, `github_pat_`, `AIza`, `AKIA`, `xoxb-`, `xoxp-`) with UTF-8 char-boundary safety before returning output or persisting logs.
 

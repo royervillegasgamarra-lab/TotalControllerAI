@@ -135,7 +135,12 @@ jobs:
 
       - name: Orb and Esc×2 on a Virtual Screen
         working-directory: rust-exoskeleton
-        run: xvfb-run -a -s "-screen 0 1280x800x24" cargo test -p exo-desktop -- --ignored --test-threads=1 --nocapture
+        run: |
+          xvfb-run -a -s "-screen 0 1280x800x24" cargo test -p exo-desktop -- --ignored --skip on_wayland --test-threads=1 --nocapture
+          export WAYLAND_DISPLAY=wayland-test
+          cargo test -p exo-desktop -- --ignored on_wayland_without
+          sudo modprobe uinput
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="sudo -E" cargo test -p exo-desktop -- --ignored on_wayland_two
 
       - name: Build Optimized Linux Release Binary
         working-directory: rust-exoskeleton
