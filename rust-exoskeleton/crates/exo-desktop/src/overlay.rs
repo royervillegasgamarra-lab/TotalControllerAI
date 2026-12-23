@@ -1,6 +1,6 @@
 //! The Orb as the rest of the engine sees it: calls begin, report and finish, and the Orb shows
 //! them. The state lives in `orb_state.rs`, the drawing in `overlay_sdf.rs` and the windows in
-//! `orb_window.rs`. Without a Windows desktop everything here does nothing.
+//! `orb_window.rs`. Without a desktop everything here does nothing.
 //!
 //! `TOTALCONTROLLER_ORB=0` turns it off, `TOTALCONTROLLER_SOUND=1` gives it sound and
 //! `TOTALCONTROLLER_ORB_MOTION=reduced` calms it down.
@@ -157,7 +157,7 @@ static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 fn session() -> &'static Session {
     static SESSION: OnceLock<Session> = OnceLock::new();
     SESSION.get_or_init(|| {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         if orb_enabled() {
             return Session::new(crate::orb_window::claim_slot());
         }
@@ -167,7 +167,7 @@ fn session() -> &'static Session {
 
 /// Tells the one that draws that there is something new.
 fn show() {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     if orb_enabled() {
         crate::orb_window::start(&SHUTDOWN);
         crate::orb_window::wake();
@@ -338,11 +338,31 @@ fn hold_for(state: OrbState) -> u64 {
     }
 }
 
+/// While it lives, screenshots do not show the Orb. Windows leaves it out by itself; elsewhere
+/// the Orb hides for a moment.
+pub struct OrbUnseen(#[cfg(target_os = "linux")] Option<crate::orb_window::Unseen>);
+
+pub fn orb_unseen(at_most_ms: u64) -> OrbUnseen {
+    #[cfg(target_os = "linux")]
+    {
+        OrbUnseen(
+            orb_enabled()
+                .then(|| crate::orb_window::hide_for(at_most_ms))
+                .flatten(),
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = at_most_ms;
+        OrbUnseen()
+    }
+}
+
 /// Leaves the Orb to the other sessions. To be called when the server closes.
 pub fn orb_shutdown() {
     SHUTDOWN.store(true, Ordering::Release);
     session().close();
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     if orb_enabled() {
         crate::orb_window::wake();
     }
@@ -456,13 +476,15 @@ pub fn flash_guide_halo(x: i32, y: i32, w: i32, h: i32, duration_ms: u64) {
     }
     orb_pulse_work(OrbState::DesktopAct, Some((x + w / 2, y + h / 2)));
 
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (x, y, w, h, duration_ms);
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
+        use crate::orb_loop::Canvas;
+
         let dur = duration_ms.clamp(200, 5_000);
         let pad = 8;
         let ox = x - pad;

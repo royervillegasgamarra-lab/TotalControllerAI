@@ -1,0 +1,28 @@
+name: Linux Orb check (temporary)
+on:
+  push:
+    branches: [feat/linux-orb-and-stop]
+permissions:
+  contents: read
+jobs:
+  orb:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libegl-dev libgl-dev libdrm-dev libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev libxcb-shape0-dev libxrandr-dev libdbus-1-dev libpipewire-0.3-dev libspa-0.2-dev libclang-dev libgbm-dev xvfb fonts-dejavu-core imagemagick
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - working-directory: rust-exoskeleton
+        if: "!cancelled()"
+        run: cargo fmt --all -- --check
+      - working-directory: rust-exoskeleton
+        if: "!cancelled()"
+        run: cargo clippy -p exo-desktop -p exo-mcp --all-targets -- -D warnings
+      - working-directory: rust-exoskeleton
+        if: "!cancelled()"
+        run: ORB_PICTURE=/tmp/orb.png xvfb-run -a -s "-screen 0 1280x800x24" cargo test -p exo-desktop -- --include-ignored --test-threads=1 --nocapture
+      - if: "!cancelled()"
+        run: convert /tmp/orb.png -quality 80 /tmp/orb.jpg && base64 -w 1500 /tmp/orb.jpg | sed 's/^/PIC:/'

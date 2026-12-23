@@ -1383,6 +1383,9 @@ fn run_tool(paths: &ControlPaths, tool_name: &str, args: &Value) -> exo_core::Re
                 map.remove("action");
                 map.remove("intentDigest");
             }
+            if acts && let Some(problem) = exo_desktop::killswitch::stop_key_problem() {
+                out["emergencyStop"] = json!(problem);
+            }
             if let Some(before) = before {
                 let nothing = json!({ "timeoutMs": 100 });
                 if expect.is_none() {

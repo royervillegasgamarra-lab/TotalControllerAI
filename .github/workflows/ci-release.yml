@@ -108,7 +108,9 @@ jobs:
             libpipewire-0.3-dev \
             libspa-0.2-dev \
             libclang-dev \
-            libgbm-dev
+            libgbm-dev \
+            xvfb \
+            fonts-dejavu-core
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -130,6 +132,10 @@ jobs:
           cargo check --workspace
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace --no-fail-fast
+
+      - name: Orb and Esc×2 on a Virtual Screen
+        working-directory: rust-exoskeleton
+        run: xvfb-run -a -s "-screen 0 1280x800x24" cargo test -p exo-desktop -- --ignored --test-threads=1 --nocapture
 
       - name: Build Optimized Linux Release Binary
         working-directory: rust-exoskeleton
