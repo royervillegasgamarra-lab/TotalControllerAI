@@ -196,6 +196,12 @@ for idx in path:
     if acc is None:
         raise RuntimeError("AT-SPI2 node disappeared")
 
+# The path only says where the node was: refuse when another one took its place.
+expected = sys.argv[4] if len(sys.argv) > 4 else ""
+current = (acc.get_name() or "").strip()
+if expected and not expected.startswith("<unnamed:") and current and current[:100] != expected:
+    raise RuntimeError("AT-SPI2 node changed; re-run tca_screen_observe")
+
 if op in ("invoke", "click", "toggle", "select"):
     act = acc.get_action_iface()
     if not act or act.get_n_actions() <= 0:
@@ -289,6 +295,7 @@ fn linux_execute_atspi_pattern(ref_id: &str, op: &str, value: Option<&str>) -> R
             &path_json,
             op,
             value.unwrap_or(""),
+            &target.name,
         ])
         .output()?;
     if !out.status.success() {

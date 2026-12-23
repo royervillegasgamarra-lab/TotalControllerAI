@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use exo_core::config::normalize_rel_path;
-use exo_core::privacy::{is_sensitive_path, redact_secrets};
+use exo_core::privacy::is_sensitive_path;
 use exo_core::{ExoError, Result};
 use ignore::WalkBuilder;
 use oxc_allocator::Allocator;
@@ -61,6 +61,20 @@ pub struct FileSymbol {
     pub signature: Option<String>,
 }
 
+impl FileSymbol {
+    /// `function parse 12-40 (raw: &str) -> Value`; `-` marks what is private.
+    pub fn brief(&self) -> String {
+        let private = if self.exported { "" } else { "-" };
+        let signature = self.signature.as_deref().unwrap_or("");
+        format!(
+            "{private}{} {} {}-{} {signature}",
+            self.kind, self.name, self.start_line, self.end_line
+        )
+        .trim_end()
+        .to_string()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FileSkeleton {
@@ -96,17 +110,6 @@ pub struct DirectoryMap {
 pub enum MapOutput {
     File(FileSkeleton),
     Directory(DirectoryMap),
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FileSliceReport {
-    pub file: String,
-    pub total_lines: usize,
-    pub start_line: usize,
-    pub end_line: usize,
-    pub truncated: bool,
-    pub content: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -215,9 +218,29 @@ pub fn validate_json_syntax(source: &str) -> SyntaxValidation {
     }
 }
 
+/// Rust syntax errors with their line. The lexical pass explains unbalanced delimiters better;
+/// the parser finds the rest.
+pub fn validate_rust_syntax(source: &str) -> SyntaxValidation {
+    let lexical = validate_rust_delimiters(source);
+    if !lexical.valid {
+        return lexical;
+    }
+    let error = syn::parse_file(source).err().map(|e| {
+        let at = e.span().start();
+        format!("{e} at line {}:{}", at.line, at.column + 1)
+    });
+    // The parser keeps every text it has seen on this thread until told otherwise.
+    proc_macro2::extra::invalidate_current_thread_spans();
+    SyntaxValidation {
+        valid: error.is_none(),
+        error_count: usize::from(error.is_some()),
+        errors: error.into_iter().collect(),
+    }
+}
+
 /// Fast lexical Rust syntax validator (<1 ms): verifies string/raw-string/block-comment termination
 /// and balanced `{}`, `()`, `[]` delimiters while ignoring comments, strings, and char literals.
-pub fn validate_rust_syntax(source: &str) -> SyntaxValidation {
+fn validate_rust_delimiters(source: &str) -> SyntaxValidation {
     let bytes = source.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
@@ -492,6 +515,20 @@ fn extract_declaration_symbols(
                 end_line: lines.line_of(cls.span.end),
                 signature: sig,
             });
+            out.extend(cls.body.body.iter().filter_map(|el| {
+                let ClassElement::MethodDefinition(m) = el else {
+                    return None;
+                };
+                let name = m.key.static_name()?.display().to_string();
+                Some(FileSymbol {
+                    kind: "method".to_string(),
+                    exported: exported && !name.starts_with('#'),
+                    name,
+                    start_line: lines.line_of(m.span.start),
+                    end_line: lines.line_of(m.span.end),
+                    signature: None,
+                })
+            }));
         }
         Declaration::TSInterfaceDeclaration(iface) => {
             let fields: Vec<String> = iface
@@ -591,7 +628,7 @@ fn extract_python_skeleton(rel_file: String, source: &str) -> FileSkeleton {
                     imports.push(m.to_string());
                 }
             }
-        } else if indent == 0 {
+        } else {
             let (kind, rest) = if let Some(r) = trimmed.strip_prefix("async def ") {
                 ("async-function", r)
             } else if let Some(r) = trimmed.strip_prefix("def ") {
@@ -601,18 +638,27 @@ fn extract_python_skeleton(rel_file: String, source: &str) -> FileSkeleton {
             } else {
                 continue;
             };
-
             let name: String = rest
                 .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
                 .collect();
             if name.is_empty() {
                 continue;
             }
+            // Nested only as a member of a class: functions inside functions are details.
+            let parent = symbols
+                .iter()
+                .filter(|s| s.start_line <= idx && idx < s.end_line)
+                .max_by_key(|s| s.start_line);
+            let exported = match parent {
+                Some(p) if p.kind == "class" => p.exported && !name.starts_with('_'),
+                None if indent == 0 => !name.starts_with('_'),
+                _ => continue,
+            };
             let sig_raw = rest.trim_end_matches(':');
             let sig: String = sig_raw[name.len()..].chars().take(100).collect();
 
-            // Estimate block end line by indentation
+            // The block goes on while the lines are deeper than its first one.
             let mut end_line = idx + 1;
             for (next_idx, next_raw) in lines_vec.iter().enumerate().skip(idx + 1) {
                 let nt = next_raw.trim();
@@ -620,7 +666,7 @@ fn extract_python_skeleton(rel_file: String, source: &str) -> FileSkeleton {
                     continue;
                 }
                 let next_indent = next_raw.len() - next_raw.trim_start().len();
-                if next_indent == 0 && !nt.starts_with(')') && !nt.starts_with(']') {
+                if next_indent <= indent && !nt.starts_with(')') && !nt.starts_with(']') {
                     break;
                 }
                 end_line = next_idx + 1;
@@ -628,7 +674,7 @@ fn extract_python_skeleton(rel_file: String, source: &str) -> FileSkeleton {
 
             symbols.push(FileSymbol {
                 kind: kind.to_string(),
-                exported: !name.starts_with('_'),
+                exported,
                 name,
                 start_line: idx + 1,
                 end_line,
@@ -830,7 +876,7 @@ fn extract_rust_skeleton(rel_file: String, source: &str) -> FileSkeleton {
     let lines_vec: Vec<&str> = source.lines().collect();
     let total_lines = lines_vec.len().max(1);
     let brace_stats = scan_rust_line_braces(source);
-    let syntax_valid = validate_rust_syntax(source).valid;
+    let syntax_valid = validate_rust_delimiters(source).valid;
     let mut imports = Vec::new();
     let mut symbols = Vec::new();
 
@@ -958,6 +1004,35 @@ fn extract_rust_skeleton(rel_file: String, source: &str) -> FileSkeleton {
         imports,
         symbols,
     }
+}
+
+/// Symbols called `name`. `Type::name` or `Type.name` only looks inside `Type`.
+pub fn find_symbols<'a>(skeleton: &'a FileSkeleton, name: &str) -> Vec<&'a FileSymbol> {
+    let name = name.trim();
+    let (owner, member) = match name.rsplit_once("::").or_else(|| name.rsplit_once('.')) {
+        Some((owner, member)) => (Some(owner), member),
+        None => (None, name),
+    };
+    let base = |n: &'a str| n.split('<').next().unwrap_or(n).trim();
+    let found: Vec<&FileSymbol> = skeleton
+        .symbols
+        .iter()
+        .filter(|s| s.name == member)
+        .filter(|s| {
+            owner.is_none_or(|owner| {
+                skeleton.symbols.iter().any(|o| {
+                    base(&o.name) == owner
+                        && o.start_line < s.start_line
+                        && s.end_line <= o.end_line
+                })
+            })
+        })
+        .collect();
+    // `Foo` means the type; its `impl` blocks only when nothing else has that name.
+    if found.len() > 1 && found.iter().any(|s| s.kind != "impl") {
+        return found.into_iter().filter(|s| s.kind != "impl").collect();
+    }
+    found
 }
 
 pub fn extract_file_skeleton_from_source(
@@ -1213,65 +1288,6 @@ pub fn map_target(repo: &Path, target: &str) -> Result<MapOutput> {
         file_count: summaries.len(),
         files: summaries,
     }))
-}
-
-/// Reads a bounded line slice (`start_line..=end_line`, 1-indexed, max 350 lines) of ANY text file
-/// on the machine (relative to workspace OR absolute path) with `.env*`/secret blocking and redaction.
-pub fn read_file_lines(
-    repo: &Path,
-    target: &str,
-    start_line: usize,
-    end_line: usize,
-) -> Result<FileSliceReport> {
-    let abs = resolve_target_path(repo, target);
-    if is_sensitive_path(&abs) {
-        return Err(ExoError::PrivacyBlocked(format!(
-            "Refusing to read sensitive file: {target}"
-        )));
-    }
-    if !abs.is_file() {
-        return Err(ExoError::NotFound(format!("File not found: {target}")));
-    }
-    let meta = fs::metadata(&abs)?;
-    if meta.len() > 4 * 1024 * 1024 {
-        return Err(ExoError::InvalidInput(format!(
-            "File exceeds 4 MB text-slice safety limit ({} bytes): {target}",
-            meta.len()
-        )));
-    }
-    let raw = fs::read_to_string(&abs).map_err(|e| {
-        ExoError::InvalidInput(format!("Unable to read UTF-8 text from '{target}': {e}"))
-    })?;
-    let all_lines: Vec<&str> = raw.lines().collect();
-    let total_lines = all_lines.len();
-    let s = start_line.max(1);
-    let requested_end = if end_line == 0 {
-        s.saturating_add(199)
-    } else {
-        end_line.max(s)
-    };
-    let capped_end = requested_end.min(s.saturating_add(349)).min(total_lines);
-
-    let mut rendered = String::new();
-    if total_lines > 0 && s <= total_lines {
-        for (idx, line) in all_lines[(s - 1)..capped_end].iter().enumerate() {
-            let ln = s + idx;
-            rendered.push_str(&format!("L{ln}: {}\n", redact_secrets(line)));
-        }
-    }
-
-    let label = abs
-        .strip_prefix(repo)
-        .map(normalize_rel_path)
-        .unwrap_or_else(|_| normalize_rel_path(&abs));
-    Ok(FileSliceReport {
-        file: label,
-        total_lines,
-        start_line: s.min(total_lines.max(1)),
-        end_line: capped_end,
-        truncated: capped_end < total_lines,
-        content: rendered,
-    })
 }
 
 /// Lists ANY directory tree on the machine (relative to workspace OR absolute path) up to `max_depth`

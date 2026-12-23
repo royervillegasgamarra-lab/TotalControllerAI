@@ -1,6 +1,6 @@
 # TotalControllerAI: auditoría y plan técnico v4
 
-Fecha: 2026-12-23. Base auditada: commit `d32c706`. No se ha modificado código.
+Fecha: 2026-12-23. Base auditada: commit `d32c706`. La auditoría se hizo sin modificar código; el avance se anota en cada fase.
 
 ## 1. Resumen
 
@@ -153,6 +153,8 @@ Los clientes que cargan herramientas bajo demanda, como Claude Code, ya evitan p
 | blenderlens-mcp | Undo por llamada, validación de assets y medidas | **Adoptar** | Cubre F8 y la validación geométrica |
 | BlenderGym | Pérdida fotométrica, Chamfer y CLIP desde vistas fijas | **Adaptar** | Vistas fijas y Chamfer sí. CLIP exige otro modelo en memoria |
 | Darwin Gödel Machine | Evaluación por etapas, archivo de variantes y sandbox | **Adaptar** | Etapas y aislamiento sí; promoción autónoma, no |
+| rtk | Filtros de salida por comando | **Adoptar la idea** | Mezcla Apache-2.0 y BUSL-1.1: no se copia código sin revisar su licencia |
+| Codex | Formato `apply_patch` con búsqueda tolerante (`seek_sequence`) | **Adoptar** | Apache-2.0. Simulado con nuestros dos últimos bloques: 11–24 % menos bytes que `oldText`/`newText` |
 
 **Por qué Skydive y Freefall se sienten fluidos.** Percepción y acción se solapan, no se reenvía lo que no cambió, las órdenes simples evitan el modelo y cada acción se valida justo antes de ejecutarse. Podemos reproducir todo eso dentro del servidor. No podemos eliminar la espera del LLM entre turnos: hay que reducir turnos con secuencias condicionales. Los datos de Freefall proceden de su mantenedor y, en parte, de una aplicación simulada.
 
@@ -176,6 +178,8 @@ Carriles ──► almacén de resultados (salida completa, cursor, TTL)
 
 Se mantiene Rust sin Tokio: hilos, canales y un único hilo escritor de stdout. Un crate nuevo, `exo-runtime`, contiene planificador, eventos, resultados y trabajos.
 
+**Compatibilidad con MCP 2026-07-28**: esa versión elimina `initialize` y `ping`, exige `server/discover`, lleva la versión y las capacidades en el `_meta` de cada petición y deja obsoleto Sampling. El bucle nuevo atenderá ambas formas: hoy el servidor negocia hasta 2025-11-25 y los clientes actuales deben seguir funcionando. No se usará Sampling. La extensión Tasks se valora al hacer los trabajos largos.
+
 ### 4.1 Ingeniería de programación (prioridad central)
 
 **Una llamada para `leer → editar → comprobar tipos → probar`.** Se amplía `tca_batch`; no hace falta otra herramienta:
@@ -194,6 +198,7 @@ Se mantiene Rust sin Tokio: hilos, canales y un único hilo escritor de stdout. 
 - **Transacción real**: diario con archivos creados, modificados y borrados; hash previo; escritura temporal más renombrado; comprobación del rollback. Nunca se informa `rolledBack:true` sin verificarlo.
 - **Parche fallido reutilizable**: al revertir se guarda con un `patchId`, para corregirlo sin reenviarlo entero.
 - **Lectura múltiple**: varios rangos o símbolos por llamada. Ataca el patrón `map → map`.
+- **Formato `apply_patch`** en `tca_code_edit_tx` y `tca_batch`, como alternativa a `oldText`/`newText` y `symbolName`. Pasa por la misma transacción y conserva CRLF/LF. Si el contexto coincide en más de un sitio, se rechaza.
 
 **Localización por capas**: índice de símbolos → AST → LSP → texto. Cada resultado indica qué capa lo produjo y con qué certeza.
 - tree-sitter sustituye al escáner propio de Rust y Python; oxc se mantiene para JS/TS.
@@ -212,6 +217,11 @@ Se mantiene Rust sin Tokio: hilos, canales y un único hilo escritor de stdout. 
 | Accesorio | Tiempos, digests, rutas repetidas, tests correctos | Solo con `detail:"full"` |
 
 - **Almacén de resultados**: la salida larga se guarda con los secretos eliminados, límite de tamaño y caducidad. La respuesta trae los errores, el final y un identificador para pedir más.
+- **Compresión por comando** (git, cargo, Vitest, pytest, tsc, listados), apoyada en ese almacén:
+  - Código 0: se quitan las líneas que solo dicen que todo va bien. Los avisos y los tests omitidos se conservan. Un diff pedido nunca se comprime.
+  - Otro código: salida estructurada si hay parser. Si no, inicio, final, líneas de error e identificador de la salida completa.
+  - Comando compuesto o no reconocido: no se filtra.
+- **Ahorro medido**: `trajectories.jsonl` añade `rawBytes` a los `bytesOut` que ya registra. Mide bytes; el ahorro por tarea resuelta solo lo demuestra la evaluación congelada.
 - **Texto directo** para código, en vez de JSON escapado.
 - **Delta explícito**: el modelo envía `knownHash` y recibe `unchanged` o el diff. El servidor no debe suponer lo que el modelo recuerda, porque el cliente puede haber compactado la conversación.
 - **Perfiles** `coding`, `3d`, `desktop` y `full`, elegidos al arrancar con `--profile`. El cambio en caliente usa `tools/list_changed`, con moderación: alterar el catálogo puede invalidar la caché de prompt.
@@ -246,6 +256,8 @@ Se mantiene Rust sin Tokio: hilos, canales y un único hilo escritor de stdout. 
 - Un comando de shell arbitrario no se puede clasificar con total fiabilidad ni revertir siempre. Los comandos no reconocidos se tratan como R2 y las rutas remotas exigen confirmación.
 - `Esc×2` aborta en todos los modos.
 - Auditoría en JSONL encadenado por hash: petición, decisión, efecto y forma de deshacer.
+- **Contenido externo**: tras leer una web, el navegador u OCR, la sesión queda marcada hasta que termina, y todo comando fuera de una lista segura exige confirmación local. No detecta lo que el cliente lea con sus propias herramientas.
+- **Lectura web ligera**: HTTP a Markdown en Rust, sin abrir navegador; CDP queda para páginas dinámicas o con sesión. Bloquea direcciones locales y privadas, también tras una redirección. No se activa antes que la marca anterior.
 - Windows impide controlar ventanas con más privilegios. No se propone ejecutar todo como administrador.
 
 **Bucle de escritorio**: observar → actuar → esperar un evento → verificar una condición, todo en una llamada. Antes de actuar se comprueba el `runtime_id`; si no coincide y hay más de un candidato, se rechaza.
@@ -253,6 +265,7 @@ Se mantiene Rust sin Tokio: hilos, canales y un único hilo escritor de stdout. 
 ### 4.4 Blender
 
 **Protocolo live v4**
+- Antes de fijarlo, revisión corta del servidor MCP oficial de Blender Lab, si es accesible, para no duplicar sus APIs.
 - Token por sesión, mensajes con longitud, `jobId` idempotente, estado y cancelación.
 - Nunca se pasa a headless una vez enviado el trabajo. Si vence el plazo se devuelve el `jobId`.
 - Antes de cambiar: comprobar cambios sin guardar, copia `.blend` y punto de undo. Si falla el script, restaurar y verificar.
@@ -308,11 +321,27 @@ struct WorkEvent {
 ### 4.6 Automejora con garantías
 
 - **Memoria episódica útil**: firma del error, contexto, diferencia entre el intento fallido y el correcto, y verificación.
+- **Pista al fallar**: `verify` y `batch` adjuntan como máximo dos episodios verificados y muy similares (firma del error más BM25), con resumen e identificador, en 400 bytes. Sin coincidencia clara, nada.
 - **Ciclo de una regla**: candidata → validada → activa → retirada. Se activa tras ayudar en casos independientes y se retira si empeora resultados.
 - **Macros**: fuera de `orient` hasta que tengan parámetros y sean ejecutables.
 - **Evolución aislada**: worktree propio, evaluadores fuera del repositorio candidato y casos reservados que el candidato no ve.
 - **Etapas**: compilar → tests → tareas cortas → suite completa. Línea base en caliente, orden alternado y varias repeticiones.
 - **Promoción**: mejora superior al ruido, ninguna regresión crítica y aprobación humana. Se conserva el binario anterior para volver atrás.
+
+### 4.7 Tareas largas con cierre verificado
+
+Una tarea se cierra cuando el motor ejecuta su verificación y pasa, no cuando el modelo dice que ha terminado. Reutiliza `verify`, los checkpoints y el almacén de resultados.
+
+- **`tca_loop`**, solo en el perfil `coding`: `start`, `next`, `verify`, `status` y `abort`. `next` devuelve la tarea pendiente y, si es un reintento, el último fallo.
+- **Estado en JSON** con escritura atómica: objetivo, tareas, dependencias, comandos de verificación, intentos y último checkpoint. Sin SQLite.
+- **Verificación que no se cumple en vacío**: se exige que se ejecuten tests y que no desaparezca ninguno. Si la tarea añade un test, debe fallar antes del cambio.
+- **Tests protegidos**: archivos de test, scripts de verificación y también los tests escritos dentro del código (`#[cfg(test)]` en Rust). Si cambian sin permiso explícito, la verificación se rechaza y se restaura solo lo protegido; el resto del trabajo se conserva.
+- **Límites propios**: iteraciones, tiempo y tres fallos seguidos con la misma firma (archivo, código y mensaje, sin números de línea). Al llegar a uno, el loop queda en pausa y decide el usuario.
+- **Commits automáticos** apagados por defecto. Nunca hace push.
+- **Stop hook de Claude Code**, opcional y sin instalarlo por su cuenta: `totalcontrollerai loop hook-stop`, declarado con `args` para no pasar por Git Bash. Solo actúa en la sesión que inició el loop (`session_id`). La verificación termina antes que el plazo del hook.
+- **Lanzador externo** (una sesión nueva del agente por iteración): aplazado. Entra solo si en la evaluación congelada resuelve más tareas o gasta menos que una sesión normal. Necesitaría un worktree y permisos limitados en el propio agente.
+
+**Límite**: se garantiza que el motor no marca `DONE` sin verificar. No se puede garantizar que el cliente siga trabajando, porque el usuario puede interrumpir y Claude Code limita los bloqueos seguidos. Un agente con terminal propia también podría editar los archivos de estado.
 
 ## 5. Hoja de ruta
 
@@ -331,18 +360,56 @@ Tamaño: **S**, cambio localizado; **M**, varios módulos; **L**, subsistema nue
 | 0.7 | `exec` conserva final y código de salida; `isError` correcto | `oracles.rs`, `governance.rs`, `mcp_server.rs` | Alto | S | El error al final de una salida larga siempre llega |
 | 0.8 | Medir bytes, truncamientos, fase y firma del error; versión de binario | `trajectories.rs`, `telemetry.rs`, `scripts/install.ps1` | Medio | S | Informe de línea base reproducible |
 
+**Estado al 2026-12-23: la fase 0 está hecha.** 0.1, 0.2, 0.3 y 0.7 están en el commit `330e126`; 0.4, 0.5, 0.6 y 0.8, en la misma rama.
+
+- **0.4**: 8 s por respuesta del LSP y 45 s por operación del navegador, ajustables. Un LSP que falla se omite durante 10 minutos: la primera consulta tardó 829 ms y las siguientes, 1 ms.
+- **0.5**: el script solo se envía tras reconocer al addon y con su token. Una vez enviado no se repite en headless. El trabajo sin guardar se copia antes de tocar la escena. Probado con Blender 5.3.1 sin ventana.
+- **0.6**: se actúa solo sobre el control observado. Con cinco botones «Delete» idénticos en una ventana real: 0 pulsaciones equivocadas. `background` ya no admite `focus` ni `open`.
+- **0.8**: `benchmarks/baseline-report.mjs` repite las mismas llamadas y comprueba que el resultado coincide. El instalador compara la versión del binario con la del repositorio.
+- **Filtro de secretos** (hallazgo del bloque 1): cubre cada texto de la respuesta, también los errores. Se rechaza una edición que escribiría `[REDACTED]` sobre el secreto real.
+
+Sin probar: Blender Live con la ventana abierta, `Esc×2` pulsado físicamente y el cambio de AT-SPI2 en Linux.
+
 ### Fases 1 a 6
 
 | Fase | Entrega | Archivos principales | Impacto | Tamaño | Depende de |
 |---|---|---|---|---|---|
-| 1. Runtime y tokens | Carriles, cancelación, progreso, eventos, almacén de resultados, perfiles, schemas compactos | `crates/exo-runtime/` (nuevo), `mcp_server.rs`, `catalog.rs`, `governance.rs`; dividir `main.rs` en `tools/*.rs` | Muy alto | L | 0 |
-| 2. Programación | Pipeline ampliado, lectura múltiple, `baseHash`, `patchId`, índice de símbolos, tree-sitter, LSP | `pipeline.rs` e `index.rs` (nuevos), `edit_tx.rs`, `parser.rs`, `graph.rs`, `lsp.rs` | Muy alto | L | 1 |
+| 1. Runtime y tokens | Carriles, cancelación, progreso, eventos, almacén de resultados, compresión por comando, perfiles, schemas compactos, compatibilidad con MCP 2026-07-28 | `crates/exo-runtime/` (nuevo), `mcp_server.rs`, `catalog.rs`, `governance.rs`; dividir `main.rs` en `tools/*.rs` | Muy alto | L | 0 |
+| 2. Programación | Pipeline ampliado, `apply_patch`, lectura múltiple, `baseHash`, `patchId`, índice de símbolos, tree-sitter, LSP | `pipeline.rs` e `index.rs` (nuevos), `edit_tx.rs`, `parser.rs`, `graph.rs`, `lsp.rs` | Muy alto | L | 1 |
+| 2.5. Tareas verificadas | `tca_loop`, tests protegidos, límites, Stop hook opcional | `loop_engine.rs` (nuevo) en `exo-runtime`, `tools/loop_tool.rs` (nuevo), `main.rs` | Alto | M | 1, 2 |
 | 3. Orbe | Anfitrión único, 10 fases, etiquetas, audio opcional | `orb_host.rs` (nuevo), `overlay.rs`, `overlay_sdf.rs` | Medio | M | 1 |
 | 4. Blender | Protocolo v4, viewport real, multirreferencia, métricas, DSL único | `integrations/blender-addon/tca_dsl.py` y `tca_view.py` (nuevos), `tca_live_bridge.py`, `studio3d.rs` | Alto | L | 0.5, 1 |
-| 5. Sistema y escritorio | ConPTY, trabajos, CDP persistente, eventos UIA, política R0–R4 | `terminal.rs`, `jobs.rs` y `cdp.rs` (nuevos), `uia.rs`, `capture.rs`, `exo-system/src/lib.rs` | Alto | L | 0.1, 1 |
-| 6. Automejora | Episodios, ciclo de reglas, worktree, evaluación por etapas | `memory.rs`, `trajectories.rs`, `solve.rs`, `benchmarks/tasks/` (nuevo) | Medio | M | 0.8, 2 |
+| 5. Sistema y escritorio | ConPTY, trabajos, CDP persistente, eventos UIA, política R0–R4, marca de contenido externo, lectura web ligera | `terminal.rs`, `jobs.rs` y `cdp.rs` (nuevos), `uia.rs`, `capture.rs`, `exo-system/src/lib.rs` | Alto | L | 0.1, 1 |
+| 6. Automejora | Episodios y pista al fallar, ciclo de reglas, worktree, evaluación por etapas | `memory.rs`, `trajectories.rs`, `solve.rs`, `benchmarks/tasks/` (nuevo) | Medio | M | 0.8, 2 |
 
-Tras la fase 1, las fases 3, 4 y 5 son independientes entre sí. La 2 debe ir primero por prioridad.
+**Estado al 2026-12-23: las fases 1 a 6 están implementadas** (versión 4.0.0, sin publicar). Lo que cambió respecto al plan y por qué:
+
+| Tema | Plan | Hecho | Motivo |
+|---|---|---|---|
+| Runtime | Crate `exo-runtime` | Módulos `lanes.rs`, `calls.rs` y `exo-core/src/task.rs` | Un crate más no aportaba nada |
+| Sintaxis | tree-sitter | `syn` para Rust y el Python instalado para `.py` | En este equipo no hay compilador de C; se mantiene Rust puro |
+| Escritura | Temporal y renombrar | Escribir, releer y comparar, con checkpoint previo | Conserva permisos y enlaces |
+| Navegador | `cdp.rs` | Puente de Node que queda conectado | Reutiliza lo probado, sin cliente WebSocket nuevo |
+| Lectura web | Cliente HTTP en Rust | `curl.exe` de Windows con la dirección ya comprobada | Sin dependencias; una página no puede llegar a la red local |
+| Eventos UIA | Suscripción | Lectura en caché y comparación cada 80 ms | Más simple y suficiente para `expect` |
+| Git, servicios | Herramientas propias | `exec`, que ya condensa la salida, con control de riesgo | Menos catálogo |
+| Evolución | Worktree de git | Copia de los archivos | Incluye los cambios sin confirmar y sirve sin git |
+| Permisos | Sin definir | Ventana propia, «No» por defecto, 50 s | Funciona con cualquier cliente MCP |
+| `tca_loop` | Puede cerrar con commit | Nunca hace commit ni push; reanudar lo decide el usuario | Es una acción que sale del control del motor |
+| Macros | Fuera de `orient` hasta ser ejecutables | Solo con `detail: "full"` | Sin cambios |
+
+**Medido el 2026-12-23 en un portátil de 8 GB**
+
+- **Catálogo**: completo, 11.783 B; `coding`, 6.500 B o menos (lo vigila un test).
+- **Informe base**: 51.162 B sin tratar, 9.174 B enviados. `orient`, 313 B en un proyecto pequeño y 842 B en este.
+- **Pruebas**: 143 tests, los 10 resultados de la suite completa y 9 de 9 tareas cortas (`benchmarks/run-tasks.mjs`). El binario del bloque 1 supera 4 de esas 9; varias miden funciones nuevas, así que no es una comparación neutral.
+- **HTTP de solo lectura**: 20 de 20 intentos de escritura bloqueados.
+- **Orbe**: visible en 2–4 ms. Una llamada cancelada se detiene en 259 ms y `ping` responde en 0,13 ms (p95) durante un trabajo.
+- **Escritorio**: leer una ventana pequeña cuesta 43 ms después de la primera vez (172 ms).
+
+**Fallo encontrado de paso**: en proyectos sin Vitest no se ejecutaba ningún test y la verificación decía que todo iba bien. Ahora se usan Jest o `node --test`, y si no corre ninguno la respuesta lo dice (`tests: "none ran"`).
+
+**Pendiente de probar**: `Esc×2` pulsado físicamente, el código de Linux, el instalador completo, un servidor LSP real, la cancelación por HTTP, el Orbe en pantallas de alta densidad y con movimiento reducido, y la evaluación congelada de 48 tareas con un modelo real. Sin ella no se puede afirmar cuántos tokens se ahorran por tarea resuelta.
 
 ### Métricas de éxito
 
@@ -352,9 +419,19 @@ Tras la fase 1, las fases 3, 4 y 5 son independientes entre sí. La 2 debe ir pr
 | `orient` | 2.712 B | ≤ 1.200 B |
 | Tokens por tarea resuelta | Sin medir | −40 % sin bajar la tasa de éxito |
 | Llamadas por ciclo leer-editar-probar | 3 o más | 1–2 |
+| Salida de tests correctos | cargo −87 % a −89 %, pytest −77 %; Vitest 5 ya resume (738 B) | −50 % de bytes, con todos los avisos |
+| Salida de un comando que falla | 60 de 60 fallos contados; 12 en la respuesta y el resto por identificador | Todos los errores y un identificador de la salida completa |
+| Bytes de edición con `apply_patch` | 0 % | −15 %, sin más parches fallidos |
+| Convertir una página de prueba guardada a Markdown | No existe | < 50 ms, sin contar red ni abrir navegador |
+| Acción de riesgo tras leer contenido externo | Sin control | 100 % con confirmación local |
 | Fallos sembrados con diagnóstico completo | 0 de 1 en la prueba de Rust | 100 % |
 | Respuesta a `ping` durante un trabajo | 5.142 ms | p95 < 50 ms |
 | Cancelación de un trabajo | No existe | p95 < 500 ms |
+| Clientes MCP 2025-11-25 y 2026-07-28 | Solo hasta 2025-11-25 | Ambos superan la misma prueba de llamadas |
+| Tareas cerradas sin pasar su verificación | Sin control | 0 en casos sembrados, incluidos tests borrados y filtros sin coincidencias |
+| Reanudar un loop tras matar el proceso | No existe | Continúa en la tarea pendiente, sin repetir las cerradas |
+| Fallo imposible sembrado | Sin límite | En pausa al tercer fallo igual |
+| Respuesta de `tca_loop(next)` | No existe | ≤ 1.000 B |
 | Consulta con LSP ausente | ~400 ms | < 10 ms tras el primer intento |
 | UIA, ventana media | 576 ms (una medición) | p50 < 150 ms |
 | Evento a Orbe visible | Sin medir | p95 < 50 ms |
@@ -369,6 +446,8 @@ Tras la fase 1, las fases 3, 4 y 5 son independientes entre sí. La 2 debe ir pr
 |---|---|
 | Concurrencia introduce carreras | Escrituras en serie por workspace y pruebas de cancelación en cada etapa |
 | Recortar demasiado obliga a repetir llamadas | Medir tokens por tarea resuelta, no por respuesta |
+| Cada añadido agranda las fases 1 y 2 | Entra solo si mejora la evaluación congelada; si no, se retira |
+| Un loop gasta tokens sin avanzar | Límites propios, pausa y comparación con una sesión normal en la evaluación congelada |
 | tree-sitter y rust-analyzer aumentan binario y RAM | Medir antes de activar; LSP opcional |
 | Renombrar herramientas rompe clientes | Mantener nombres y alias durante toda la v4 |
 | El undo de Blender invalida referencias | Volver a resolver objetos por nombre tras cada paso y conservar la copia `.blend` |
@@ -385,7 +464,9 @@ Cambios 0.1, 0.2, 0.3 y 0.7, cada uno con el test que hoy falla. Son los que det
 - Trae Agent: [ckg_tool.py](https://github.com/bytedance/trae-agent/blob/main/trae_agent/tools/ckg_tool.py), [artículo](https://arxiv.org/abs/2507.23370)
 - [UI-TARS Desktop](https://github.com/bytedance/UI-TARS-desktop), [Agent S](https://github.com/simular-ai/Agent-S), [artículo de Agent S3](https://arxiv.org/abs/2510.02250)
 - [Serena](https://github.com/oraios/serena), [codebase-memory](https://arxiv.org/abs/2603.27277)
-- Anthropic: [Code execution with MCP](https://www.anthropic.com/engineering/code-execution-with-mcp), [Advanced tool use](https://www.anthropic.com/engineering/advanced-tool-use)
+- [rtk](https://github.com/rtk-ai/rtk), [Codex `apply-patch`](https://github.com/openai/codex/tree/main/codex-rs/apply-patch)
+- Anthropic: [Code execution with MCP](https://www.anthropic.com/engineering/code-execution-with-mcp), [Advanced tool use](https://www.anthropic.com/engineering/advanced-tool-use), [agentes de larga duración](https://www.anthropic.com/engineering/effective-harnesses-for-long-running-agents), [diseño de harness](https://www.anthropic.com/engineering/harness-design-long-running-apps)
+- [Cambios de MCP 2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28/changelog), [hooks de Claude Code](https://code.claude.com/docs/en/hooks)
 - [Freefall](https://github.com/walidboulanouar/freefall), [Skydive en VentureBeat](https://venturebeat.com/orchestration/openai-unveils-skydive-a-persistent-audio-visual-agent-that-controls-your-entire-computer-by-voice-in-near-realtime), [MiniSkydive](https://arxiv.org/abs/2612.35593)
 - [blender-mcp](https://github.com/ahujasid/blender-mcp), [blenderlens-mcp](https://github.com/pzalutski-pixel/blenderlens-mcp), [BlenderGym](https://arxiv.org/abs/2504.01786)
 - [Darwin Gödel Machine](https://arxiv.org/abs/2505.22954), [GraphicsCaptureSession](https://learn.microsoft.com/en-us/uwp/api/windows.graphics.capture.graphicscapturesession)

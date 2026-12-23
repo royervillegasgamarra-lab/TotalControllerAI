@@ -4,6 +4,7 @@
 //! error itself. Each parser keeps the complete message block (types, diffs, notes) of a failure.
 
 use exo_core::privacy::elide_middle;
+use exo_core::proc::strip_ansi;
 use serde::Serialize;
 
 /// Longest single message kept; beyond this its middle is elided with an explicit marker.
@@ -83,25 +84,6 @@ fn parse_location(raw: &str) -> Option<Location> {
         _ => (head, last, None),
     };
     (!path.is_empty()).then(|| (path.replace('\\', "/"), line, col))
-}
-
-/// Drops ANSI colour sequences, which some tools emit even when writing to a file.
-fn strip_ansi(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\u{1b}' && chars.peek() == Some(&'[') {
-            chars.next();
-            for n in chars.by_ref() {
-                if n.is_ascii_alphabetic() {
-                    break;
-                }
-            }
-        } else if c != '\r' {
-            out.push(c);
-        }
-    }
-    out
 }
 
 fn push_unique(out: &mut Vec<Diagnostic>, diag: Diagnostic) {
@@ -359,6 +341,70 @@ pub fn parse_vitest(raw: &str) -> Vec<Diagnostic> {
     out
 }
 
+/// Failing tests from `node --test --test-reporter=tap`.
+pub fn parse_node_tap(raw: &str) -> Vec<Diagnostic> {
+    let text = strip_ansi(raw);
+    let mut out = Vec::new();
+    // What the file itself printed when it could not even start.
+    let mut printed: Vec<&str> = Vec::new();
+    let mut lines = text.lines().peekable();
+    while let Some(line) = lines.next() {
+        let trimmed = line.trim_start();
+        if let Some(said) = line.strip_prefix("# ") {
+            if !said.starts_with("Subtest: ") {
+                printed.push(said);
+            }
+            continue;
+        }
+        let Some((_, name)) = trimmed
+            .strip_prefix("not ok ")
+            .and_then(|rest| rest.split_once(" - "))
+        else {
+            if trimmed.starts_with("ok ") {
+                printed.clear();
+            }
+            continue;
+        };
+        let (mut place, mut container) = (None, false);
+        let mut message = String::new();
+        // `key: value`, or `key: |-` and the text below it with more indentation.
+        let mut in_error = None;
+        while let Some(field) = lines.next_if(|l| l.trim() != "...") {
+            let depth = field.len() - field.trim_start().len();
+            let body = field.trim();
+            if let Some(at) = in_error {
+                if depth > at || body.is_empty() {
+                    message.push_str(body);
+                    message.push('\n');
+                    continue;
+                }
+                in_error = None;
+            }
+            let Some((key, value)) = body.split_once(": ") else {
+                continue;
+            };
+            let value = value.trim_matches('\'').replace("\\\\", "/");
+            match key {
+                "location" => place = parse_location(&value),
+                "failureType" => container = value == "subtestsFailed",
+                "error" if value.starts_with(['|', '>']) => in_error = Some(depth),
+                "error" => message = format!("{value}\n"),
+                "expected" | "actual" => message.push_str(&format!("{key}: {value}\n")),
+                _ => {}
+            }
+        }
+        if container {
+            continue;
+        }
+        if message.trim() == "test failed" && !printed.is_empty() {
+            message = printed.join("\n");
+        }
+        printed.clear();
+        out.push(Diagnostic::new(&message).at(place).for_test(name));
+    }
+    out
+}
+
 /// `src/a.ts(3,5): error TS2322: ...`, with the indented lines that explain the types.
 pub fn parse_tsc(raw: &str) -> Vec<Diagnostic> {
     let text = strip_ansi(raw);
@@ -600,5 +646,16 @@ mod tests {
         );
         assert_eq!(at(&d[0]), ("C:/p/a.js", 3));
         assert_eq!(d[0].code.as_deref(), Some("no-undef"));
+    }
+
+    #[test]
+    fn node_tap_gives_the_innermost_failure_with_its_values() {
+        let raw = "TAP version 13\n# Subtest: g\n    # Subtest: inner\n    not ok 1 - inner\n      ---\n      location: 'C:\\\\r\\\\a.test.mjs:4:3'\n      failureType: 'testCodeFailure'\n      error: |-\n        Expected values to be strictly equal:\n        \n        3 !== 8\n        \n      code: 'ERR_ASSERTION'\n      expected: 8\n      actual: 3\n      ...\n    1..1\nnot ok 1 - g\n  ---\n  failureType: 'subtestsFailed'\n  error: '1 subtest failed'\n  ...\n# SyntaxError: bad\nnot ok 2 - b.mjs\n  ---\n  failureType: 'testCodeFailure'\n  error: 'test failed'\n  ...\n";
+        let found = parse_node_tap(raw);
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert_eq!(found[0].file.as_deref(), Some("C:/r/a.test.mjs"));
+        assert_eq!(found[0].line, Some(4));
+        assert!(found[0].message.contains("3 !== 8") && found[0].message.contains("expected: 8"));
+        assert!(found[1].message.contains("SyntaxError"));
     }
 }

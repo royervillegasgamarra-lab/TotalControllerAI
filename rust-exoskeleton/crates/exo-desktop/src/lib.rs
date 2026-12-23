@@ -5,9 +5,14 @@
 pub mod actions;
 pub mod browser;
 pub mod capture;
+mod clipboard;
+pub mod confirm;
 pub mod dpi_win32;
 pub mod killswitch;
 pub mod ocr;
+pub mod orb_state;
+#[cfg(windows)]
+pub mod orb_window;
 pub mod overlay;
 pub mod overlay_sdf;
 pub mod platform;
@@ -97,6 +102,23 @@ mod tests {
 
         // Background mode rejects raw mouse clicks
         assert!(dispatch_action(DesktopMode::Background, click, &ks).is_err());
+        // ... and anything that takes the focus away from the user
+        for stealing in [
+            DesktopAction::Focus {
+                title: "zz-no-window".to_string(),
+            },
+            DesktopAction::Open {
+                target: "zz-nothing".to_string(),
+            },
+            DesktopAction::UiaPattern {
+                target_ref: "e999".to_string(),
+                op: "focus".to_string(),
+                value: None,
+            },
+        ] {
+            let err = dispatch_action(DesktopMode::Background, stealing, &ks).expect_err("focus");
+            assert!(err.to_string().contains("Background mode forbids"), "{err}");
+        }
 
         // Mismatched intent_digest on Background/Drive is blocked by Constitutional Governance
         let uia_act = DesktopAction::UiaPattern {
@@ -326,6 +348,12 @@ level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theigh
             OrbState::Sculpt3D,
             OrbState::SelfEvolve,
             OrbState::Alert,
+            OrbState::Reading,
+            OrbState::Compiling,
+            OrbState::Testing,
+            OrbState::Executing,
+            OrbState::Waiting,
+            OrbState::Done,
         ];
 
         for (idx, &state) in all_states.iter().enumerate() {
@@ -351,6 +379,7 @@ level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theigh
                     reach_x: 0.0,
                     reach_y: 0.0,
                     impact_pulse: 0.0,
+                    progress: (state == OrbState::Testing).then_some(0.6),
                     order,
                 },
             );
@@ -616,7 +645,7 @@ level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theigh
             {
                 let g2 = orb_begin_work(OrbState::DesktopAct, Some((420, 320)));
                 assert_eq!(orb_in_flight_count(), base + 2);
-                g2.finish(OrbState::Idle, false, 400);
+                g2.finish(OrbState::Idle, "", 400);
                 assert_eq!(orb_in_flight_count(), base + 1);
             }
             // g1 dropped automatically without explicit finish

@@ -78,6 +78,16 @@ impl ControlPaths {
         Self::from_root(default_platform_data_root())
     }
 
+    /// Long tasks with verified closing.
+    pub fn loops_dir(&self) -> PathBuf {
+        self.control_root.join("loops")
+    }
+
+    /// Full outputs that did not fit in a reply (see `results`).
+    pub fn results_dir(&self) -> PathBuf {
+        self.control_root.join("results")
+    }
+
     pub fn from_root(root: PathBuf) -> Self {
         let user_home = env::var("USERPROFILE")
             .or_else(|_| env::var("HOME"))

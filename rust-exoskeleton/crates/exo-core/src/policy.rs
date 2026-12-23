@@ -21,13 +21,29 @@ pub fn is_read_only_call(canonical_tool: &str, args: &Value) -> bool {
     };
     match canonical_tool {
         "tca_orient" | "tca_code_localize" | "tca_code_map" | "tca_code_impact"
-        | "tca_code_search" | "tca_code_cbm_query" | "tca_code_lsp" | "tca_screen_observe" => true,
+        | "tca_code_search" | "tca_code_cbm_query" | "tca_screen_observe" => true,
+        // Only a rename writes, and only when it is told to.
+        "tca_code_lsp" => args.get("apply").is_none_or(|v| *v == Value::Bool(false)),
+        "tca_loop" => has("action", "next", &["next", "status"]),
         "tca_solve" => has("mode", "tournament", &["ideate", "blueprint"]),
         "tca_checkpoint" => has("action", "list", &["list"]),
         "tca_screen_act" => has("mode", "dry-run", &["dry-run", "guide"]),
         // `inspect` starts Blender and can write renders and exports next to the scene.
         "tca_3d_studio" => has("mode", "sculpt", &["guide"]),
-        "tca_browser" => has("op", "tabs", &["tabs", "dom-map", "screenshot"]),
+        "tca_browser" => has(
+            "op",
+            "tabs",
+            &[
+                "tabs",
+                "dom-map",
+                "text",
+                "read",
+                "wait",
+                "console",
+                "network",
+                "screenshot",
+            ],
+        ),
         "tca_sys_and_memory" => has(
             "domain",
             "health",
@@ -39,8 +55,15 @@ pub fn is_read_only_call(canonical_tool: &str, args: &Value) -> bool {
                 "workspaces",
                 "scan-projects",
                 "memory-list",
+                "episodes",
                 "memory-search",
                 "graph-query",
+                "result",
+                "job-list",
+                "job-read",
+                "file-list",
+                "audit",
+                "help",
             ],
         ),
         // Verification runs the project's tests and build scripts, and edits must never pass.
@@ -76,6 +99,7 @@ mod tests {
             ("tca_screen_act", json!({ "mode": "live" })),
             ("tca_3d_studio", json!({ "mode": "inspect" })),
             ("tca_browser", json!({ "op": "eval" })),
+            ("tca_code_lsp", json!({ "op": "rename", "apply": true })),
             ("tca_brand_new_tool", json!({})),
         ] {
             let name = canonical_tool_name(tool);
