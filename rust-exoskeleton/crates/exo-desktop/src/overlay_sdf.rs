@@ -73,6 +73,8 @@ pub struct OrbRenderParams {
     /// Normalized directional reach vector `(reach_x, reach_y)` toward active screen/work target
     pub reach_x: f32,
     pub reach_y: f32,
+    /// Instantaneous strike/completion ripple intensity `0.0` (none) .. `1.0` (fresh impact burst)
+    pub impact_pulse: f32,
     pub order: PixelOrder,
 }
 
@@ -88,6 +90,7 @@ impl Default for OrbRenderParams {
             work_energy: 0.0,
             reach_x: 0.0,
             reach_y: 0.0,
+            impact_pulse: 0.0,
             order: PixelOrder::RgbaPremul,
         }
     }
@@ -764,6 +767,7 @@ pub fn render_orb_frame(buf: &mut [u8; ORB_BUF_BYTES], params: &OrbRenderParams)
     let scene = scene_3d();
     let phase = params.phase;
     let work = params.work_energy.clamp(0.0, 1.0);
+    let impact = params.impact_pulse.clamp(0.0, 1.0);
     let (deep, primary, secondary, core_col) = state_palette(params.state);
 
     let (spin_mul, pulse_gain) = match params.state {
@@ -776,6 +780,7 @@ pub fn render_orb_frame(buf: &mut [u8; ORB_BUF_BYTES], params: &OrbRenderParams)
         OrbState::SelfEvolve => (1.85_f32, 1.16 + 0.22 * (phase * 3.6).sin()),
         OrbState::Alert => (2.35_f32, 0.95 + 0.45 * (phase * 7.5).sin().abs()),
     };
+    let pulse_gain = pulse_gain + impact * 0.32;
 
     let p = phase * spin_mul;
     let rots = [
@@ -914,6 +919,31 @@ pub fn render_orb_frame(buf: &mut [u8; ORB_BUF_BYTES], params: &OrbRenderParams)
                 y1,
                 if k == 4 { 420.0 } else { 290.0 } * strength,
                 220,
+            );
+        }
+    }
+
+    // 4b. Transient kinetic impact/completion shockwave ripple (expands 26 -> 60 px & fades cleanly)
+    if impact > 0.02 {
+        let wave_t = 1.0 - impact;
+        let ring_r = 26.0 + wave_t * 34.0;
+        let ring_intensity = (360.0 * impact * vis).min(420.0);
+        let segs = 36usize;
+        let step_a = TAU / segs as f32;
+        for s in 0..segs {
+            let a0 = s as f32 * step_a + phase * 0.4;
+            let a1 = a0 + step_a * 0.72;
+            let (s0, c0) = a0.sin_cos();
+            let (s1, c1) = a1.sin_cos();
+            splat_aa_line(
+                &mut energy,
+                &mut accent_buf,
+                half + c0 * ring_r,
+                half + s0 * ring_r,
+                half + c1 * ring_r,
+                half + s1 * ring_r,
+                ring_intensity,
+                250,
             );
         }
     }

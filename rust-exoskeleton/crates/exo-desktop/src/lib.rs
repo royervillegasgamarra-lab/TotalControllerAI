@@ -350,6 +350,7 @@ level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theigh
                     work_energy: if state == OrbState::Idle { 0.0 } else { 0.9 },
                     reach_x: 0.0,
                     reach_y: 0.0,
+                    impact_pulse: 0.0,
                     order,
                 },
             );
@@ -594,5 +595,117 @@ level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theigh
             text: "tca-test".to_string(),
         };
         assert!(dispatch_action(DesktopMode::DryRun, cb_write, &ks).is_ok());
+    }
+
+    #[test]
+    fn orb_v33_in_flight_lifecycle_multimonitor_standoff_and_impact_ripple_work() {
+        use crate::dpi_win32::VirtualScreen;
+        use crate::overlay::{
+            compute_impact_envelope, compute_standoff_goal, compute_target_reach, orb_begin_work,
+            orb_in_flight_count,
+        };
+        use crate::overlay_sdf::{
+            ORB_BUF_BYTES, ORB_DIM, OrbRenderParams, OrbState, PixelOrder, render_orb_frame,
+        };
+
+        // 1. In-flight RAII guard tracks nested work and cleans up reliably on finish & drop
+        let base = orb_in_flight_count();
+        {
+            let g1 = orb_begin_work(OrbState::Sculpt3D, Some((400, 300)));
+            assert_eq!(orb_in_flight_count(), base + 1);
+            {
+                let g2 = orb_begin_work(OrbState::DesktopAct, Some((420, 320)));
+                assert_eq!(orb_in_flight_count(), base + 2);
+                g2.finish(OrbState::Idle, false, 400);
+                assert_eq!(orb_in_flight_count(), base + 1);
+            }
+            // g1 dropped automatically without explicit finish
+            drop(g1);
+        }
+        assert_eq!(orb_in_flight_count(), base);
+
+        // 2. Multi-monitor standoff works even on negative-coordinate secondary displays
+        let left_and_primary = VirtualScreen {
+            x: -1920,
+            y: 0,
+            w: 3840,
+            h: 1080,
+        };
+        let dim = ORB_DIM as i32;
+        let (gx, gy) = compute_standoff_goal(-960, 540, 960.0, 540.0, left_and_primary, dim);
+        // Orb must stay on the left monitor (negative X), offset ~54 px toward +X, NOT covering (-960, 540)
+        assert!(gx < 0.0, "expected orb on negative-X monitor, got gx={gx}");
+        let center_x = gx + (dim as f32) * 0.5;
+        let center_y = gy + (dim as f32) * 0.5;
+        let dist = ((center_x - (-960.0)).hypot(center_y - 540.0)).round();
+        assert!(
+            (48.0..=60.0).contains(&dist),
+            "expected ~54px standoff from target, got {dist}"
+        );
+
+        // 3. Target reach points directly from orb center toward target (-X direction)
+        let (rx, ry) = compute_target_reach(gx, gy, -960, 540, dim);
+        assert!(
+            rx < -0.95 && ry.abs() < 0.15,
+            "expected reach toward -X, got ({rx},{ry})"
+        );
+
+        // 4. Impact shockwave envelope decays smoothly over 340 ms and renders valid premultiplied alpha
+        assert!((compute_impact_envelope(1_000, 1_000) - 1.0).abs() < 1e-4);
+        assert!(compute_impact_envelope(1_170, 1_000) > 0.2);
+        assert_eq!(compute_impact_envelope(1_340, 1_000), 0.0);
+
+        let mut buf_plain = Box::new([0u8; ORB_BUF_BYTES]);
+        let mut buf_impact = Box::new([0u8; ORB_BUF_BYTES]);
+        render_orb_frame(
+            &mut buf_plain,
+            &OrbRenderParams {
+                state: OrbState::DesktopAct,
+                phase: 1.0,
+                visibility: 1.0,
+                work_energy: 0.9,
+                reach_x: rx,
+                reach_y: ry,
+                impact_pulse: 0.0,
+                order: PixelOrder::BgraPremul,
+                ..OrbRenderParams::default()
+            },
+        );
+        render_orb_frame(
+            &mut buf_impact,
+            &OrbRenderParams {
+                state: OrbState::DesktopAct,
+                phase: 1.0,
+                visibility: 1.0,
+                work_energy: 0.9,
+                reach_x: rx,
+                reach_y: ry,
+                impact_pulse: 0.75,
+                order: PixelOrder::BgraPremul,
+                ..OrbRenderParams::default()
+            },
+        );
+        let sum_plain: u64 = buf_plain
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|p| p[3] as u64)
+            .sum();
+        let sum_impact: u64 = buf_impact
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|p| p[3] as u64)
+            .sum();
+        assert!(
+            sum_impact > sum_plain,
+            "impact shockwave should visibly boost energy ({sum_impact} vs {sum_plain})"
+        );
+        for px in buf_impact.as_chunks::<4>().0 {
+            let a = px[3];
+            assert!(px[0] <= a && px[1] <= a && px[2] <= a);
+        }
+        assert_eq!(buf_impact[3], 0);
+        assert_eq!(buf_impact[ORB_BUF_BYTES - 1], 0);
     }
 }

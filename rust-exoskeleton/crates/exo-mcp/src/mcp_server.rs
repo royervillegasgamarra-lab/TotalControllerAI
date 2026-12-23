@@ -205,7 +205,31 @@ pub fn process_mcp_message(paths: &ControlPaths, msg: &Value) -> Option<Value> {
             } else {
                 exo_desktop::overlay::OrbState::Thinking
             };
-            exo_desktop::overlay::orb_pulse_work(active_orb_state, None);
+            // Resolve live spatial anchor so the orb orbits beside Blender, Browser, or observed windows
+            let orb_anchor = if cfg!(test) {
+                None
+            } else if name.contains("3d_studio") {
+                exo_desktop::dpi_win32::find_window(Some("Blender"))
+                    .filter(|w| !w.minimized && w.bounds.w > 200 && w.bounds.h > 200)
+                    .map(|w| (w.bounds.x + w.bounds.w - 96, w.bounds.y + 96))
+            } else if name.contains("browser") {
+                ["Edge", "Chrome", "Brave", "Chromium"]
+                    .iter()
+                    .find_map(|b| exo_desktop::dpi_win32::find_window(Some(b)))
+                    .filter(|w| !w.minimized && w.bounds.w > 200 && w.bounds.h > 200)
+                    .map(|w| (w.bounds.x + w.bounds.w - 96, w.bounds.y + 96))
+            } else if name.contains("screen_observe") {
+                args.get("title")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .and_then(|t| exo_desktop::dpi_win32::find_window(Some(t)))
+                    .filter(|w| !w.minimized && w.bounds.w > 80 && w.bounds.h > 80)
+                    .map(|w| (w.bounds.x + w.bounds.w / 2, w.bounds.y + w.bounds.h / 2))
+            } else {
+                None
+            };
+            let orb_guard = exo_desktop::overlay::orb_begin_work(active_orb_state, orb_anchor);
             let t_call = std::time::Instant::now();
             let call_res = handle_mcp_tool_call(paths, name, &args);
             let call_ms = t_call.elapsed().as_millis() as u64;
@@ -255,22 +279,18 @@ pub fn process_mcp_message(paths: &ControlPaths, msg: &Value) -> Option<Value> {
                 err_kind.clone(),
             );
 
-            // Transition Neural Orb v3 cleanly based on outcome / promotion / invariant alert
+            // Synchronize Neural Orb v3.3 completion / alert / evolution wave cleanly with outcome
             if matches!(
                 err_kind.as_deref(),
                 Some("ConstitutionalBlocked" | "PrivacyBlocked" | "IntegrityMismatch")
             ) {
-                exo_desktop::overlay::orb_set_state(exo_desktop::overlay::OrbState::Alert, None);
+                orb_guard.finish(exo_desktop::overlay::OrbState::Alert, false, 2_200);
+            } else if !is_ok {
+                orb_guard.finish(exo_desktop::overlay::OrbState::Alert, false, 950);
             } else if reflect.promoted_macro_id.is_some() || reflect.upserted_recovery_edge {
-                exo_desktop::overlay::orb_set_state(
-                    exo_desktop::overlay::OrbState::SelfEvolve,
-                    None,
-                );
+                orb_guard.finish(exo_desktop::overlay::OrbState::SelfEvolve, false, 1_800);
             } else {
-                exo_desktop::overlay::orb_set_state(exo_desktop::overlay::OrbState::Idle, None);
-                if call_ms >= 140 {
-                    exo_desktop::overlay::orb_play_cue(exo_desktop::overlay::HoloCue::Done);
-                }
+                orb_guard.finish(exo_desktop::overlay::OrbState::Idle, call_ms >= 140, 520);
             }
             match call_res {
                 Ok(mut val) => {
@@ -481,6 +501,7 @@ pub fn run_stdio_server(paths: &ControlPaths) -> exo_core::Result<()> {
                 }
             }
             Ok(None) => {
+                exo_desktop::overlay::orb_shutdown();
                 let _ = exo_code::lsp::shutdown_all_lsp_sessions();
                 break; // Clean EOF from MCP host
             }

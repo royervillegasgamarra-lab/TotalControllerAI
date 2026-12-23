@@ -34,7 +34,7 @@ use crate::dpi_win32::{
 };
 use crate::killswitch::KillSwitch;
 use crate::ocr::{find_ocr_text_target, lookup_cached_ocr_target, wait_for_ocr_text};
-use crate::overlay::{OrbState, flash_guide_halo, orb_pulse_work};
+use crate::overlay::{OrbState, flash_guide_halo, orb_pulse_impact, orb_pulse_work};
 use crate::platform::current_backend;
 use crate::uia::{execute_uia_pattern_on_ref, lookup_cached_uia_target};
 
@@ -1165,6 +1165,9 @@ fn execute_single_action(action: &DesktopAction, kill_switch: &KillSwitch) -> Re
                 )));
             }
             focus_window_by_hwnd(win.hwnd)?;
+            let cx = win.bounds.x + win.bounds.w / 2;
+            let cy = win.bounds.y + win.bounds.h / 2;
+            orb_pulse_impact(OrbState::DesktopAct, Some((cx, cy)));
             Ok(format!("focused:{}", win.title))
         }
         DesktopAction::Open { target } => {
@@ -1174,6 +1177,7 @@ fn execute_single_action(action: &DesktopAction, kill_switch: &KillSwitch) -> Re
                     "open requires a non-empty app, file, or URL".to_string(),
                 ));
             }
+            orb_pulse_impact(OrbState::DesktopAct, None);
             open_os_target(clean)?;
             Ok(format!("opened:{clean}"))
         }
@@ -1184,7 +1188,7 @@ fn execute_single_action(action: &DesktopAction, kill_switch: &KillSwitch) -> Re
             normalized,
         } => {
             let (px, py) = resolve_xy(*x, *y, *normalized);
-            orb_pulse_work(OrbState::DesktopAct, Some((px, py)));
+            orb_pulse_impact(OrbState::DesktopAct, Some((px, py)));
             click_physical(px, py, button, kill_switch)
         }
         DesktopAction::DoubleClick {
@@ -1194,7 +1198,7 @@ fn execute_single_action(action: &DesktopAction, kill_switch: &KillSwitch) -> Re
             normalized,
         } => {
             let (px, py) = resolve_xy(*x, *y, *normalized);
-            orb_pulse_work(OrbState::DesktopAct, Some((px, py)));
+            orb_pulse_impact(OrbState::DesktopAct, Some((px, py)));
             double_click_physical(px, py, button, kill_switch)
         }
         DesktopAction::Scroll {
@@ -1223,8 +1227,10 @@ fn execute_single_action(action: &DesktopAction, kill_switch: &KillSwitch) -> Re
         } => {
             let (fx, fy) = resolve_xy(*from_x, *from_y, *normalized);
             let (tx, ty) = resolve_xy(*to_x, *to_y, *normalized);
-            orb_pulse_work(OrbState::DesktopAct, Some((tx, ty)));
-            drag_physical(fx, fy, tx, ty, button, *duration_ms, kill_switch)
+            orb_pulse_work(OrbState::DesktopAct, Some((fx, fy)));
+            let res = drag_physical(fx, fy, tx, ty, button, *duration_ms, kill_switch)?;
+            orb_pulse_impact(OrbState::DesktopAct, Some((tx, ty)));
+            Ok(res)
         }
         DesktopAction::Wait { ms } => wait_interruptible(*ms, kill_switch),
         DesktopAction::WaitChange {
@@ -1249,7 +1255,15 @@ fn execute_single_action(action: &DesktopAction, kill_switch: &KillSwitch) -> Re
             target_ref,
             op,
             value,
-        } => execute_uia_pattern_on_ref(target_ref, op, value.as_deref()),
+        } => {
+            if let Some(uia) = lookup_cached_uia_target(target_ref) {
+                flash_guide_halo(uia.x - uia.w / 2, uia.y - uia.h / 2, uia.w, uia.h, 420);
+                orb_pulse_impact(OrbState::DesktopAct, Some((uia.x, uia.y)));
+            } else {
+                orb_pulse_work(OrbState::DesktopAct, None);
+            }
+            execute_uia_pattern_on_ref(target_ref, op, value.as_deref())
+        }
         DesktopAction::ClickText {
             text,
             window_title,
@@ -1261,6 +1275,7 @@ fn execute_single_action(action: &DesktopAction, kill_switch: &KillSwitch) -> Re
                     ExoError::NotFound(format!("Visible OCR text not found: '{text}'"))
                 })?;
             flash_guide_halo(hit.x, hit.y, hit.w, hit.h, 450);
+            orb_pulse_impact(OrbState::DesktopAct, Some((hit.center_x, hit.center_y)));
             let res = if *double_click {
                 double_click_physical(hit.center_x, hit.center_y, button, kill_switch)?
             } else {
@@ -1279,6 +1294,7 @@ fn execute_single_action(action: &DesktopAction, kill_switch: &KillSwitch) -> Re
             let hit = wait_for_ocr_text(text, window_title.as_deref(), *max_wait_ms, || {
                 current_backend().poll_killswitch(kill_switch)
             })?;
+            orb_pulse_impact(OrbState::DesktopAct, Some((hit.center_x, hit.center_y)));
             Ok(format!(
                 "wait_text:found(#{} '{}' at {},{})",
                 hit.ref_id, hit.text, hit.center_x, hit.center_y
@@ -1317,6 +1333,7 @@ fn execute_single_action(action: &DesktopAction, kill_switch: &KillSwitch) -> Re
                 )));
             };
             flash_guide_halo(bx, by, bw, bh, 450);
+            orb_pulse_impact(OrbState::DesktopAct, Some((cx, cy)));
             let res = if *double_click {
                 double_click_physical(cx, cy, button, kill_switch)?
             } else {
@@ -1340,19 +1357,23 @@ fn execute_single_action(action: &DesktopAction, kill_switch: &KillSwitch) -> Re
         }
         DesktopAction::TypeText { text } => {
             orb_pulse_work(OrbState::DesktopAct, None);
-            current_backend().inject_type(text, kill_switch)
+            let res = current_backend().inject_type(text, kill_switch)?;
+            orb_pulse_impact(OrbState::DesktopAct, None);
+            Ok(res)
         }
         DesktopAction::Hotkey { keys } => {
-            orb_pulse_work(OrbState::DesktopAct, None);
+            orb_pulse_impact(OrbState::DesktopAct, None);
             current_backend().inject_hotkey(keys)
         }
         DesktopAction::ClipboardRead => {
+            orb_pulse_work(OrbState::DesktopAct, None);
             let text = clipboard_read_text()?;
             let preview: String = text.chars().take(12_000).collect();
             Ok(format!("clipboard:{preview}"))
         }
         DesktopAction::ClipboardWrite { text } => {
             let bytes = clipboard_write_text(text)?;
+            orb_pulse_impact(OrbState::DesktopAct, None);
             Ok(format!("clipboard_written:{bytes}_bytes"))
         }
         DesktopAction::PasteText { text } => {
@@ -1360,6 +1381,7 @@ fn execute_single_action(action: &DesktopAction, kill_switch: &KillSwitch) -> Re
             let bytes = clipboard_write_text(text)?;
             thread::sleep(Duration::from_millis(15));
             let hk = current_backend().inject_hotkey("ctrl+v")?;
+            orb_pulse_impact(OrbState::DesktopAct, None);
             Ok(format!("pasted:{bytes}_bytes:{hk}"))
         }
         DesktopAction::WindowManage {
@@ -1384,8 +1406,22 @@ fn execute_single_action(action: &DesktopAction, kill_switch: &KillSwitch) -> Re
                     win.title
                 )));
             }
-            orb_pulse_work(OrbState::DesktopAct, None);
-            manage_window(&win, op, *x, *y, *w, *h, *normalized)
+            let cx = win.bounds.x + win.bounds.w / 2;
+            let cy = win.bounds.y + win.bounds.h / 2;
+            orb_pulse_work(OrbState::DesktopAct, Some((cx, cy)));
+            let res = manage_window(&win, op, *x, *y, *w, *h, *normalized)?;
+            if let Some(updated) = find_window(target_title) {
+                orb_pulse_impact(
+                    OrbState::DesktopAct,
+                    Some((
+                        updated.bounds.x + updated.bounds.w / 2,
+                        updated.bounds.y + updated.bounds.h / 2,
+                    )),
+                );
+            } else {
+                orb_pulse_impact(OrbState::DesktopAct, None);
+            }
+            Ok(res)
         }
         DesktopAction::SweepCapture { .. } => Err(ExoError::InvalidInput(
             "sweep-capture must be invoked as a top-level action (not nested inside sequence)"

@@ -361,8 +361,12 @@ pub fn run_cmd_with_timeout(
         }
     }
 
-    let raw_out = fs::read_to_string(&out_path).unwrap_or_default();
-    let raw_err = fs::read_to_string(&err_path).unwrap_or_default();
+    let raw_out = fs::read(&out_path)
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_default();
+    let raw_err = fs::read(&err_path)
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_default();
     let _ = fs::remove_file(&out_path);
     let _ = fs::remove_file(&err_path);
 

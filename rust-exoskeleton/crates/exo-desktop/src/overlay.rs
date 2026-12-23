@@ -17,13 +17,14 @@ use std::ptr;
 use std::sync::OnceLock;
 #[cfg(windows)]
 use std::sync::atomic::AtomicIsize;
-use std::sync::atomic::{AtomicI32, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
 #[cfg(any(windows, target_os = "linux"))]
 use std::thread;
 #[cfg(any(windows, target_os = "linux"))]
 use std::time::Duration;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use crate::dpi_win32::{VirtualScreen, primary_monitor_bounds, virtual_screen_bounds};
 use crate::overlay_sdf::render_orb_frame;
 pub use crate::overlay_sdf::{ORB_BUF_BYTES, ORB_DIM, OrbRenderParams, OrbState, PixelOrder};
 
@@ -165,10 +166,14 @@ pub fn orb_play_cue(cue: HoloCue) {
 #[cfg(any(windows, target_os = "linux"))]
 static ORB_STARTED: OnceLock<()> = OnceLock::new();
 static ORB_STATE: AtomicU8 = AtomicU8::new(0);
-static ORB_TARGET_X: AtomicI32 = AtomicI32::new(-1);
-static ORB_TARGET_Y: AtomicI32 = AtomicI32::new(-1);
+static ORB_HAS_TARGET: AtomicBool = AtomicBool::new(false);
+static ORB_TARGET_X: AtomicI32 = AtomicI32::new(0);
+static ORB_TARGET_Y: AtomicI32 = AtomicI32::new(0);
 static ORB_HOLD_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
 static ORB_WORK_PULSE_MS: AtomicU64 = AtomicU64::new(0);
+static ORB_IMPACT_MS: AtomicU64 = AtomicU64::new(0);
+static ORB_IN_FLIGHT: AtomicU32 = AtomicU32::new(0);
+static ORB_SHUTDOWN: AtomicBool = AtomicBool::new(false);
 static ORB_RAM_PCT: AtomicU8 = AtomicU8::new(50);
 #[cfg(windows)]
 static ORB_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -194,6 +199,93 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+fn extend_hold_until(target_ms: u64) {
+    ORB_HOLD_UNTIL_MS.fetch_max(target_ms, Ordering::Relaxed);
+}
+
+fn set_target_xy(target_xy: Option<(i32, i32)>) {
+    if let Some((x, y)) = target_xy {
+        ORB_TARGET_X.store(x, Ordering::Relaxed);
+        ORB_TARGET_Y.store(y, Ordering::Relaxed);
+        ORB_HAS_TARGET.store(true, Ordering::Release);
+    }
+}
+
+fn clear_target_xy() {
+    ORB_HAS_TARGET.store(false, Ordering::Release);
+}
+
+/// Computes the orb window top-left `(goal_x, goal_y)` so the orb hovers at a crisp `~54 px`
+/// standoff beside `(target_x, target_y)` rather than occluding the clicked button, clamped to
+/// the full multi-monitor virtual desktop (including negative-coordinate displays).
+pub fn compute_standoff_goal(
+    target_x: i32,
+    target_y: i32,
+    from_center_x: f32,
+    from_center_y: f32,
+    vs: VirtualScreen,
+    dim: i32,
+) -> (f32, f32) {
+    let half = (dim as f32) * 0.5;
+    let tx = target_x as f32;
+    let ty = target_y as f32;
+    let mut vx = from_center_x - tx;
+    let mut vy = from_center_y - ty;
+    let dist = (vx * vx + vy * vy).sqrt();
+    if dist < 4.0 {
+        // Default approach from lower-right so hands reach cleanly up-left toward the element
+        vx = 0.78;
+        vy = 0.62;
+    } else {
+        vx /= dist;
+        vy /= dist;
+    }
+    let standoff = 54.0_f32;
+    let desired_cx = tx + vx * standoff;
+    let desired_cy = ty + vy * standoff;
+    let min_x = vs.x as f32;
+    let min_y = vs.y as f32;
+    let max_x = (vs.x + (vs.w - dim).max(0)) as f32;
+    let max_y = (vs.y + (vs.h - dim).max(0)) as f32;
+    (
+        (desired_cx - half).clamp(min_x, max_x),
+        (desired_cy - half).clamp(min_y, max_y),
+    )
+}
+
+/// Computes the normalized reach unit vector `(rx, ry)` from the orb's center directly into `(tx, ty)`.
+pub fn compute_target_reach(
+    orb_top_left_x: f32,
+    orb_top_left_y: f32,
+    target_x: i32,
+    target_y: i32,
+    dim: i32,
+) -> (f32, f32) {
+    let half = (dim as f32) * 0.5;
+    let dx = (target_x as f32) - (orb_top_left_x + half);
+    let dy = (target_y as f32) - (orb_top_left_y + half);
+    let len = (dx * dx + dy * dy).sqrt();
+    if len > 2.0 {
+        (dx / len, dy / len)
+    } else {
+        (0.0, -1.0)
+    }
+}
+
+/// Computes the active impact shockwave envelope (`0.0..=1.0`) over a `340 ms` window.
+pub fn compute_impact_envelope(now: u64, impact_ms: u64) -> f32 {
+    if impact_ms == 0 {
+        return 0.0;
+    }
+    let elapsed = now.saturating_sub(impact_ms);
+    if elapsed >= 340 {
+        0.0
+    } else {
+        let u = 1.0 - (elapsed as f32 / 340.0);
+        u * u
+    }
+}
+
 fn orb_enabled() -> bool {
     if cfg!(test) {
         return false;
@@ -212,7 +304,126 @@ pub fn orb_set_ram_pct(used_pct: u8) {
     ORB_RAM_PCT.store(used_pct.min(100), Ordering::Relaxed);
 }
 
-/// Pulses the Neural Orb v3.2 kinetic energy-wave hands synchronized with active work.
+/// RAII scope guard that keeps the Neural Orb continuously manifested and animated for the entire
+/// duration of an engine tool call (never expiring mid-task on slow builds/sculpts/commands),
+/// and emits a synchronized completion or alert pulse when finished.
+pub struct OrbWorkGuard {
+    active: bool,
+    started_ms: u64,
+}
+
+impl OrbWorkGuard {
+    /// Finishes the tracked operation with an explicit semantic outcome state and optional completion cue.
+    pub fn finish(mut self, outcome: OrbState, play_done_cue: bool, hold_ms: u64) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        let _ = self.started_ms;
+        finish_in_flight_work(outcome, play_done_cue, hold_ms);
+    }
+}
+
+impl Drop for OrbWorkGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            finish_in_flight_work(OrbState::Idle, false, 450);
+        }
+    }
+}
+
+fn finish_in_flight_work(outcome: OrbState, play_done_cue: bool, hold_ms: u64) {
+    let mut current = ORB_IN_FLIGHT.load(Ordering::Acquire);
+    let remaining = loop {
+        let next = current.saturating_sub(1);
+        match ORB_IN_FLIGHT.compare_exchange_weak(
+            current,
+            next,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => break next,
+            Err(observed) => current = observed,
+        }
+    };
+    if !orb_enabled() {
+        return;
+    }
+    let now = now_ms();
+    match outcome {
+        OrbState::Alert => {
+            ORB_STATE.store(OrbState::Alert as u8, Ordering::Relaxed);
+            ORB_WORK_PULSE_MS.store(now, Ordering::Relaxed);
+            ORB_IMPACT_MS.store(now, Ordering::Relaxed);
+            extend_hold_until(now + hold_ms.max(950));
+            orb_play_cue(HoloCue::Alert);
+        }
+        OrbState::SelfEvolve => {
+            ORB_STATE.store(OrbState::SelfEvolve as u8, Ordering::Relaxed);
+            ORB_WORK_PULSE_MS.store(now, Ordering::Relaxed);
+            ORB_IMPACT_MS.store(now, Ordering::Relaxed);
+            extend_hold_until(now + hold_ms.max(1_600));
+            orb_play_cue(HoloCue::Evolve);
+        }
+        OrbState::Idle => {
+            ORB_IMPACT_MS.store(now, Ordering::Relaxed);
+            if remaining == 0 {
+                let tail = if ORB_HAS_TARGET.load(Ordering::Acquire) {
+                    hold_ms.max(780)
+                } else {
+                    hold_ms.max(480)
+                };
+                extend_hold_until(now + tail);
+            }
+            if play_done_cue {
+                orb_play_cue(HoloCue::Done);
+            }
+        }
+        other => {
+            ORB_STATE.store(other as u8, Ordering::Relaxed);
+            ORB_IMPACT_MS.store(now, Ordering::Relaxed);
+            extend_hold_until(now + hold_ms.max(600));
+        }
+    }
+    wake_orb_window();
+}
+
+/// Begins a tracked in-flight engine operation. The orb manifests immediately and remains live
+/// until the returned `OrbWorkGuard` finishes or drops (immune to premature 1.1 s hideouts).
+pub fn orb_begin_work(state: OrbState, target_xy: Option<(i32, i32)>) -> OrbWorkGuard {
+    ORB_IN_FLIGHT.fetch_add(1, Ordering::AcqRel);
+    let started_ms = now_ms();
+    orb_pulse_work(state, target_xy);
+    OrbWorkGuard {
+        active: true,
+        started_ms,
+    }
+}
+
+/// Returns the current number of active in-flight operations tracked by the orb.
+pub fn orb_in_flight_count() -> u32 {
+    ORB_IN_FLIGHT.load(Ordering::Acquire)
+}
+
+/// Emits a sharp kinetic impact/completion shockwave synchronized with an exact action strike
+/// (e.g. click landing, UIA invoke, drag release, window snap, or file edit applied).
+pub fn orb_pulse_impact(state: OrbState, target_xy: Option<(i32, i32)>) {
+    ORB_IMPACT_MS.store(now_ms(), Ordering::Relaxed);
+    orb_pulse_work(state, target_xy);
+}
+
+/// Cleanly hides and signals the orb presentation thread to exit (called on MCP server EOF).
+pub fn orb_shutdown() {
+    ORB_SHUTDOWN.store(true, Ordering::Release);
+    ORB_IN_FLIGHT.store(0, Ordering::Release);
+    ORB_HOLD_UNTIL_MS.store(0, Ordering::Relaxed);
+    ORB_STATE.store(OrbState::Idle as u8, Ordering::Relaxed);
+    clear_target_xy();
+    wake_orb_window();
+}
+
+/// Pulses the Neural Orb v3.3 kinetic energy-wave hands synchronized with active work.
 /// Manifests the orb immediately if currently hidden and extends its hold window.
 pub fn orb_pulse_work(state: OrbState, target_xy: Option<(i32, i32)>) {
     if state == OrbState::Idle {
@@ -223,8 +434,8 @@ pub fn orb_pulse_work(state: OrbState, target_xy: Option<(i32, i32)>) {
     orb_set_state(state, target_xy);
 }
 
-/// Updates the Neural Orb v3.2 semantic state and optional glide target `(x, y)`.
-/// Auto-hides completely (`SW_HIDE`) when `Idle` and no active work hold remains.
+/// Updates the Neural Orb v3.3 semantic state and optional glide target `(x, y)`.
+/// Auto-hides completely (`SW_HIDE`) when `Idle`, `in_flight == 0`, and no active hold remains.
 pub fn orb_set_state(state: OrbState, target_xy: Option<(i32, i32)>) {
     if !orb_enabled() {
         return;
@@ -232,6 +443,7 @@ pub fn orb_set_state(state: OrbState, target_xy: Option<(i32, i32)>) {
     // Never spawn/show the orb window on an initial Idle call before real work starts
     if state == OrbState::Idle
         && target_xy.is_none()
+        && ORB_IN_FLIGHT.load(Ordering::Acquire) == 0
         && ORB_HOLD_UNTIL_MS.load(Ordering::Relaxed) == 0
     {
         ORB_STATE.store(OrbState::Idle as u8, Ordering::Relaxed);
@@ -240,8 +452,9 @@ pub fn orb_set_state(state: OrbState, target_xy: Option<(i32, i32)>) {
     ensure_assistant_orb_thread();
     let now = now_ms();
     let hold = ORB_HOLD_UNTIL_MS.load(Ordering::Relaxed);
-    // Preserve active visual pulses (e.g., 0.3 ms tools, glides, SelfEvolve, Alert) until hold expires
-    if state == OrbState::Idle && target_xy.is_none() && hold > now {
+    let in_flight = ORB_IN_FLIGHT.load(Ordering::Acquire);
+    // Preserve active visual pulses (e.g., fast tools, glides, SelfEvolve, Alert) until hold & work finish
+    if state == OrbState::Idle && target_xy.is_none() && (hold > now || in_flight > 0) {
         return;
     }
     let prev_state = ORB_STATE.swap(state as u8, Ordering::Relaxed);
@@ -251,35 +464,35 @@ pub fn orb_set_state(state: OrbState, target_xy: Option<(i32, i32)>) {
                 orb_play_cue(HoloCue::Think);
             }
             ORB_WORK_PULSE_MS.store(now, Ordering::Relaxed);
-            ORB_HOLD_UNTIL_MS.store(now + 1_100, Ordering::Relaxed);
+            extend_hold_until(now + 950);
         }
         OrbState::DesktopAct => {
             if target_xy.is_some() {
                 orb_play_cue(HoloCue::Act);
             }
             ORB_WORK_PULSE_MS.store(now, Ordering::Relaxed);
-            ORB_HOLD_UNTIL_MS.store(now + 1_650, Ordering::Relaxed);
+            extend_hold_until(now + 1_350);
         }
         OrbState::SelfEvolve => {
             orb_play_cue(HoloCue::Evolve);
             ORB_WORK_PULSE_MS.store(now, Ordering::Relaxed);
-            ORB_HOLD_UNTIL_MS.store(now + 1_800, Ordering::Relaxed);
+            ORB_IMPACT_MS.store(now, Ordering::Relaxed);
+            extend_hold_until(now + 1_800);
         }
         OrbState::Alert => {
             orb_play_cue(HoloCue::Alert);
             ORB_WORK_PULSE_MS.store(now, Ordering::Relaxed);
-            ORB_HOLD_UNTIL_MS.store(now + 2_200, Ordering::Relaxed);
+            ORB_IMPACT_MS.store(now, Ordering::Relaxed);
+            extend_hold_until(now + 2_200);
         }
         OrbState::Idle => {}
     }
-    if let Some((x, y)) = target_xy {
-        ORB_TARGET_X.store(x, Ordering::Relaxed);
-        ORB_TARGET_Y.store(y, Ordering::Relaxed);
+    if target_xy.is_some() {
+        set_target_xy(target_xy);
         ORB_WORK_PULSE_MS.store(now, Ordering::Relaxed);
-        ORB_HOLD_UNTIL_MS.store(now + 1_650, Ordering::Relaxed);
-    } else if state == OrbState::Idle && hold <= now {
-        ORB_TARGET_X.store(-1, Ordering::Relaxed);
-        ORB_TARGET_Y.store(-1, Ordering::Relaxed);
+        extend_hold_until(now + 1_350);
+    } else if state == OrbState::Idle && hold <= now && in_flight == 0 {
+        clear_target_xy();
     }
     wake_orb_window();
 }
@@ -313,6 +526,7 @@ pub fn render_orb_preview_png(
         work_energy,
         reach_x,
         reach_y,
+        impact_pulse: 0.0,
         order: PixelOrder::RgbaPremul,
     };
     // Warm up OnceLock 3D scene + LUT once before timing
@@ -466,8 +680,9 @@ mod win32_layered {
     pub const SW_HIDE: i32 = 0;
     pub const SW_SHOWNOACTIVATE: i32 = 4;
     pub const WM_APP_WAKE: u32 = 0x8001;
-    pub const SM_CXSCREEN: i32 = 0;
-    pub const SM_CYSCREEN: i32 = 1;
+    /// Windows 10 2004+ / Windows 11: excludes the layered overlay from DXGI/xcap/OCR screen capture
+    /// while keeping it 100% visible live to the human user!
+    pub const WDA_EXCLUDEFROMCAPTURE: u32 = 0x0000_0011;
     pub const PM_REMOVE: u32 = 0x0001;
 
     #[link(name = "user32")]
@@ -499,7 +714,7 @@ mod win32_layered {
             dw_flags: u32,
         ) -> i32;
         pub fn ShowWindow(hwnd: *mut c_void, cmd_show: i32) -> i32;
-        pub fn GetSystemMetrics(index: i32) -> i32;
+        pub fn SetWindowDisplayAffinity(hwnd: *mut c_void, dw_affinity: u32) -> i32;
         pub fn DestroyWindow(hwnd: *mut c_void) -> i32;
         pub fn PeekMessageW(
             msg: *mut Msg,
@@ -579,10 +794,9 @@ fn ensure_assistant_orb_thread() {
                 let _ = RegisterClassW(&wc);
 
                 let dim = ORB_DIM as i32;
-                let sw = GetSystemMetrics(SM_CXSCREEN).max(800);
-                let sh = GetSystemMetrics(SM_CYSCREEN).max(600);
-                let home_x = (sw - dim - 24) as f32;
-                let home_y = (sh - dim - 68) as f32;
+                let pm = primary_monitor_bounds();
+                let home_x = (pm.x + pm.w - dim - 24) as f32;
+                let home_y = (pm.y + pm.h - dim - 68) as f32;
                 let mut cur_x = home_x;
                 let mut cur_y = home_y;
                 let mut vel_x = 0.0_f32;
@@ -610,6 +824,8 @@ fn ensure_assistant_orb_thread() {
                 if hwnd.is_null() {
                     return;
                 }
+                // Keep orb 100% invisible to DXGI/xcap/OCR captures while 100% visible to the user
+                let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
 
                 let screen_dc = GetDC(ptr::null_mut());
                 let mem_dc = CreateCompatibleDC(screen_dc);
@@ -678,12 +894,20 @@ fn ensure_assistant_orb_thread() {
                         DispatchMessageW(&msg);
                     }
 
+                    if ORB_SHUTDOWN.load(Ordering::Acquire) {
+                        if is_visible {
+                            let _ = ShowWindow(hwnd, SW_HIDE);
+                        }
+                        break;
+                    }
+
                     let now = now_ms();
+                    let in_flight = ORB_IN_FLIGHT.load(Ordering::Acquire);
                     let hold = ORB_HOLD_UNTIL_MS.load(Ordering::Relaxed);
-                    if hold > 0 && now > hold {
+                    // Only expire hold & return to Idle when NO tool call is still in-flight!
+                    if in_flight == 0 && hold > 0 && now > hold {
                         ORB_HOLD_UNTIL_MS.store(0, Ordering::Relaxed);
-                        ORB_TARGET_X.store(-1, Ordering::Relaxed);
-                        ORB_TARGET_Y.store(-1, Ordering::Relaxed);
+                        clear_target_xy();
                         let cur_st = OrbState::from_u8(ORB_STATE.load(Ordering::Relaxed));
                         if cur_st != OrbState::Idle {
                             ORB_STATE.store(OrbState::Idle as u8, Ordering::Relaxed);
@@ -691,7 +915,7 @@ fn ensure_assistant_orb_thread() {
                     }
 
                     let state = OrbState::from_u8(ORB_STATE.load(Ordering::Relaxed));
-                    let active_work = state != OrbState::Idle || hold > now;
+                    let active_work = in_flight > 0 || state != OrbState::Idle || hold > now;
 
                     // Complete auto-hide when Idle & faded out -> 0.000% CPU sleeping on MsgWait(INFINITE)
                     if !active_work && visibility <= 0.01 {
@@ -707,70 +931,92 @@ fn ensure_assistant_orb_thread() {
                         continue;
                     }
 
-                    let dt = last_frame.elapsed().as_secs_f32().clamp(0.008, 0.08);
+                    let dt = last_frame.elapsed().as_secs_f32().clamp(0.008, 0.05);
                     last_frame = Instant::now();
                     let dt_scale = dt * 60.0;
 
+                    let vs = virtual_screen_bounds();
+                    let has_target = ORB_HAS_TARGET.load(Ordering::Acquire);
+                    let tx_raw = ORB_TARGET_X.load(Ordering::Relaxed);
+                    let ty_raw = ORB_TARGET_Y.load(Ordering::Relaxed);
+
                     if active_work {
                         if !is_visible {
-                            let tx_init = ORB_TARGET_X.load(Ordering::Relaxed);
-                            let ty_init = ORB_TARGET_Y.load(Ordering::Relaxed);
-                            if tx_init >= 0 && ty_init >= 0 {
-                                cur_x = (tx_init - dim / 2).clamp(0, sw - dim) as f32;
-                                cur_y = (ty_init - dim / 2).clamp(0, sh - dim) as f32;
+                            if has_target {
+                                // Manifest slightly offset along the approach path for a dynamic glide-in
+                                let (gx, gy) = compute_standoff_goal(
+                                    tx_raw,
+                                    ty_raw,
+                                    home_x + (dim as f32) * 0.5,
+                                    home_y + (dim as f32) * 0.5,
+                                    vs,
+                                    dim,
+                                );
+                                let ax = home_x - gx;
+                                let ay = home_y - gy;
+                                let alen = (ax * ax + ay * ay).sqrt().max(1.0);
+                                let lead = alen.min(92.0);
+                                let min_x = vs.x as f32;
+                                let min_y = vs.y as f32;
+                                let max_x = (vs.x + (vs.w - dim).max(0)) as f32;
+                                let max_y = (vs.y + (vs.h - dim).max(0)) as f32;
+                                cur_x = (gx + (ax / alen) * lead).clamp(min_x, max_x);
+                                cur_y = (gy + (ay / alen) * lead).clamp(min_y, max_y);
                             } else {
                                 cur_x = home_x;
                                 cur_y = home_y;
                             }
+                            vel_x = 0.0;
+                            vel_y = 0.0;
                             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                             is_visible = true;
                         }
-                        visibility = (visibility + dt * 5.8).min(1.0);
+                        visibility = (visibility + dt * 7.0).min(1.0);
                     } else {
-                        // Smooth dematerialization (~330 ms) when work finishes
-                        visibility = (visibility - dt * 3.0).max(0.0);
+                        // Smooth dematerialization (~280 ms) when work finishes
+                        visibility = (visibility - dt * 3.5).max(0.0);
                     }
 
-                    let tx_raw = ORB_TARGET_X.load(Ordering::Relaxed);
-                    let ty_raw = ORB_TARGET_Y.load(Ordering::Relaxed);
-                    let (goal_x, goal_y) = if tx_raw >= 0 && ty_raw >= 0 {
-                        (
-                            (tx_raw - dim / 2).clamp(0, sw - dim) as f32,
-                            (ty_raw - dim / 2).clamp(0, sh - dim) as f32,
+                    let (goal_x, goal_y) = if has_target {
+                        compute_standoff_goal(
+                            tx_raw,
+                            ty_raw,
+                            cur_x + (dim as f32) * 0.5,
+                            cur_y + (dim as f32) * 0.5,
+                            vs,
+                            dim,
                         )
                     } else {
                         let bob = (phase * 0.9).sin() * 3.5;
                         (home_x, home_y + bob)
                     };
 
-                    let stiffness = if tx_raw >= 0 { 0.24 } else { 0.14 };
-                    let damping = 0.78_f32.powf(dt_scale);
-                    vel_x = (vel_x + (goal_x - cur_x) * stiffness * dt_scale) * damping;
-                    vel_y = (vel_y + (goal_y - cur_y) * stiffness * dt_scale) * damping;
-                    cur_x += vel_x;
-                    cur_y += vel_y;
-                    phase += dt * 1.65;
+                    // Frame-rate independent semi-implicit spring-damper integration
+                    let stiffness = if has_target { 0.22 } else { 0.13 };
+                    let damping = 0.76_f32.powf(dt_scale);
+                    vel_x = ((vel_x + (goal_x - cur_x) * stiffness * dt_scale) * damping)
+                        .clamp(-42.0, 42.0);
+                    vel_y = ((vel_y + (goal_y - cur_y) * stiffness * dt_scale) * damping)
+                        .clamp(-42.0, 42.0);
+                    cur_x += vel_x * dt_scale;
+                    cur_y += vel_y * dt_scale;
+                    phase += dt * 1.75;
 
-                    // Synchronize kinetic energy-wave hands with live work pulses
+                    // Synchronize kinetic energy-wave hands + impact shockwave with live work pulses
                     let since_pulse = now.saturating_sub(ORB_WORK_PULSE_MS.load(Ordering::Relaxed));
+                    let impact_pulse =
+                        compute_impact_envelope(now, ORB_IMPACT_MS.load(Ordering::Relaxed));
                     let target_work = if !active_work {
                         0.0
-                    } else if since_pulse < 550 {
+                    } else if in_flight > 0 || since_pulse < 550 {
                         1.0
                     } else {
                         0.72 + 0.18 * (phase * 3.0).sin().abs()
                     };
-                    smooth_work += (target_work - smooth_work) * (dt * 9.0).min(1.0);
+                    smooth_work += (target_work - smooth_work) * (dt * 10.0).min(1.0);
 
-                    let (reach_x, reach_y) = if tx_raw >= 0 && ty_raw >= 0 {
-                        let dx = goal_x - cur_x;
-                        let dy = goal_y - cur_y;
-                        let len = (dx * dx + dy * dy).sqrt();
-                        if len > 2.0 {
-                            (dx / len, dy / len)
-                        } else {
-                            (0.0, -1.0)
-                        }
+                    let (reach_x, reach_y) = if has_target {
+                        compute_target_reach(cur_x, cur_y, tx_raw, ty_raw, dim)
                     } else {
                         (0.0, 0.0)
                     };
@@ -789,6 +1035,7 @@ fn ensure_assistant_orb_thread() {
                             work_energy: smooth_work,
                             reach_x,
                             reach_y,
+                            impact_pulse,
                             order: PixelOrder::BgraPremul,
                         },
                     );
@@ -817,14 +1064,12 @@ fn ensure_assistant_orb_thread() {
                     }
                 }
 
-                #[allow(unreachable_code)]
-                {
-                    let _ = SelectObject(mem_dc, _old_bmp);
-                    let _ = DeleteObject(hbmp);
-                    let _ = DeleteDC(mem_dc);
-                    let _ = ReleaseDC(ptr::null_mut(), screen_dc);
-                    let _ = DestroyWindow(hwnd);
-                }
+                ORB_HWND.store(0, Ordering::Release);
+                let _ = SelectObject(mem_dc, _old_bmp);
+                let _ = DeleteObject(hbmp);
+                let _ = DeleteDC(mem_dc);
+                let _ = ReleaseDC(ptr::null_mut(), screen_dc);
+                let _ = DestroyWindow(hwnd);
             });
     });
 }
@@ -884,13 +1129,34 @@ fn ensure_assistant_orb_thread() {
                 }
 
                 // Render only while working; auto-sleep in Idle (0% wasted renders)
+                let mut visibility = 0.0_f32;
                 loop {
+                    if ORB_SHUTDOWN.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let now = now_ms();
+                    let in_flight = ORB_IN_FLIGHT.load(Ordering::Acquire);
+                    let hold = ORB_HOLD_UNTIL_MS.load(Ordering::Relaxed);
+                    if in_flight == 0 && hold > 0 && now > hold {
+                        ORB_HOLD_UNTIL_MS.store(0, Ordering::Relaxed);
+                        clear_target_xy();
+                        ORB_STATE.store(OrbState::Idle as u8, Ordering::Relaxed);
+                    }
                     let state = OrbState::from_u8(ORB_STATE.load(Ordering::Relaxed));
-                    if state == OrbState::Idle {
-                        thread::sleep(Duration::from_millis(120));
+                    let active_work = in_flight > 0 || state != OrbState::Idle || hold > now;
+                    if !active_work && visibility <= 0.01 {
+                        visibility = 0.0;
+                        thread::sleep(Duration::from_millis(80));
                         continue;
                     }
+                    visibility = if active_work {
+                        (visibility + 0.14).min(1.0)
+                    } else {
+                        (visibility - 0.08).max(0.0)
+                    };
                     phase += 0.12;
+                    let impact_pulse =
+                        compute_impact_envelope(now, ORB_IMPACT_MS.load(Ordering::Relaxed));
                     render_orb_frame(
                         &mut frame,
                         &OrbRenderParams {
@@ -899,10 +1165,11 @@ fn ensure_assistant_orb_thread() {
                             vel_x: 0.0,
                             vel_y: 0.0,
                             ram_used_pct: ORB_RAM_PCT.load(Ordering::Relaxed) as f32,
-                            visibility: 1.0,
-                            work_energy: 0.9,
+                            visibility,
+                            work_energy: if active_work { 0.95 } else { 0.0 },
                             reach_x: 0.0,
                             reach_y: 0.0,
+                            impact_pulse,
                             order: PixelOrder::RgbaPremul,
                         },
                     );
@@ -984,6 +1251,8 @@ pub fn flash_guide_halo(x: i32, y: i32, w: i32, h: i32, duration_ms: u64) {
                 if hwnd.is_null() {
                     return;
                 }
+                // Keep Guide Halo 100% invisible to DXGI/xcap/OCR captures while visible to the user
+                let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
 
                 let screen_dc = GetDC(ptr::null_mut());
                 let mem_dc = CreateCompatibleDC(screen_dc);
@@ -1048,24 +1317,38 @@ pub fn flash_guide_halo(x: i32, y: i32, w: i32, h: i32, duration_ms: u64) {
                 let dst_pt = Point { x: ox, y: oy };
                 let src_pt = Point { x: 0, y: 0 };
                 let size = Size { cx: ow, cy: oh };
-                let blend = BlendFunction {
-                    blend_op: AC_SRC_OVER,
-                    blend_flags: 0,
-                    source_constant_alpha: 255,
-                    alpha_format: AC_SRC_ALPHA,
-                };
-                let _ = UpdateLayeredWindow(
-                    hwnd, screen_dc, &dst_pt, &size, mem_dc, &src_pt, 0, &blend, ULW_ALPHA,
-                );
 
                 let started = Instant::now();
                 let mut msg: Msg = std::mem::zeroed();
-                while (started.elapsed().as_millis() as u64) < dur {
+                let dur_f = dur as f32;
+                loop {
+                    let elapsed = started.elapsed().as_millis() as u64;
+                    if elapsed >= dur {
+                        break;
+                    }
+                    let t = (elapsed as f32) / dur_f;
+                    // Smooth fade-in (0..18%) -> hold -> smooth fade-out (68..100%)
+                    let env = if t < 0.18 {
+                        t / 0.18
+                    } else if t > 0.68 {
+                        ((1.0 - t) / 0.32).max(0.0)
+                    } else {
+                        1.0
+                    };
+                    let blend = BlendFunction {
+                        blend_op: AC_SRC_OVER,
+                        blend_flags: 0,
+                        source_constant_alpha: (env * 255.0).round().clamp(0.0, 255.0) as u8,
+                        alpha_format: AC_SRC_ALPHA,
+                    };
+                    let _ = UpdateLayeredWindow(
+                        hwnd, screen_dc, &dst_pt, &size, mem_dc, &src_pt, 0, &blend, ULW_ALPHA,
+                    );
                     while PeekMessageW(&mut msg, hwnd, 0, 0, PM_REMOVE) != 0 {
                         TranslateMessage(&msg);
                         DispatchMessageW(&msg);
                     }
-                    thread::sleep(Duration::from_millis(20));
+                    thread::sleep(Duration::from_millis(16));
                 }
 
                 let _ = SelectObject(mem_dc, old_bmp);
