@@ -5,8 +5,6 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::OnceLock;
 #[cfg(windows)]
 use std::thread;
-#[cfg(windows)]
-use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(windows)]
 use windows::Win32::Foundation::{LPARAM, LRESULT, POINT, WPARAM};
@@ -19,7 +17,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_SYSKEYDOWN,
 };
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 const DOUBLE_ESC_WINDOW_MS: u64 = 800;
 const MOUSE_OPPOSITION_THRESHOLD_PX: i32 = 45;
 
@@ -27,7 +25,6 @@ use crate::actions::DesktopMode;
 
 static CURRENT_GEN: AtomicU64 = AtomicU64::new(0);
 static ABORTED_GEN: AtomicU64 = AtomicU64::new(0);
-#[cfg(windows)]
 static LAST_ESC_MS: AtomicU64 = AtomicU64::new(0);
 #[cfg(windows)]
 static WATCHDOG_STARTED: OnceLock<()> = OnceLock::new();
@@ -105,12 +102,30 @@ fn read_physical_cursor() -> Option<(i32, i32)> {
     Some((x?, y?))
 }
 
-#[cfg(windows)]
-fn unix_ms_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+/// Escape was pressed: the second time in a row stops the action in progress.
+#[cfg(any(windows, target_os = "linux"))]
+fn on_escape() {
+    let now = crate::orb_state::now_ms();
+    let prev = LAST_ESC_MS.swap(now, Ordering::SeqCst);
+    if prev > 0 && now.saturating_sub(prev) <= DOUBLE_ESC_WINDOW_MS {
+        let active_gen = CURRENT_GEN.load(Ordering::SeqCst);
+        if active_gen > 0 {
+            ABORTED_GEN.store(active_gen, Ordering::SeqCst);
+            crate::overlay::orb_set_state(crate::overlay::OrbState::Alert, None);
+        }
+    }
+}
+
+/// What the user should know when `Esc×2` cannot stop everything on this computer.
+pub fn stop_key_problem() -> Option<&'static str> {
+    #[cfg(target_os = "linux")]
+    {
+        crate::esc_linux::problem()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
 }
 
 #[cfg(windows)]
@@ -123,15 +138,7 @@ unsafe extern "system" fn low_level_keyboard_proc(
         if code >= 0 && (wparam.0 as u32 == WM_KEYDOWN || wparam.0 as u32 == WM_SYSKEYDOWN) {
             let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
             if kb.vkCode == u32::from(VK_ESCAPE.0) {
-                let now = unix_ms_now();
-                let prev = LAST_ESC_MS.swap(now, Ordering::SeqCst);
-                if prev > 0 && now.saturating_sub(prev) <= DOUBLE_ESC_WINDOW_MS {
-                    let active_gen = CURRENT_GEN.load(Ordering::SeqCst);
-                    if active_gen > 0 {
-                        ABORTED_GEN.store(active_gen, Ordering::SeqCst);
-                        crate::overlay::orb_set_state(crate::overlay::OrbState::Alert, None);
-                    }
-                }
+                on_escape();
             }
         }
         CallNextHookEx(Some(HHOOK::default()), code, wparam, lparam)
@@ -159,11 +166,16 @@ fn ensure_persistent_esc_watchdog() {
     });
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn ensure_persistent_esc_watchdog() {
+    crate::esc_linux::start(on_escape);
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn ensure_persistent_esc_watchdog() {}
 
 /// Race-free persistent Desktop Safety Watchdog combining:
-/// 1. Global `Esc×2` (`< 800 ms`) hardware interrupt (Win32 LL hook on Windows).
+/// 1. Global `Esc×2` (`< 800 ms`) hardware interrupt (keyboard hook on Windows, XInput2 or evdev on Linux).
 /// 2. Physical Mouse-Opposition Tripwire (`> 45 px` human cursor movement aborts active `Drive` stream).
 pub struct KillSwitch {
     generation: u64,
@@ -207,7 +219,6 @@ impl KillSwitch {
 
     fn listen(track_mouse: bool) -> Self {
         ensure_persistent_esc_watchdog();
-        #[cfg(windows)]
         LAST_ESC_MS.store(0, Ordering::SeqCst);
         let generation = CURRENT_GEN.fetch_add(1, Ordering::SeqCst) + 1;
         let ks = Self {

@@ -170,6 +170,7 @@ pub(crate) fn capture_surface_for_ocr_with_scale(
     window_title: Option<&str>,
 ) -> Result<(String, i32, i32, xcap::image::RgbaImage, f32)> {
     init_dpi_awareness();
+    let _unseen = crate::overlay::orb_unseen(3_000);
     if let Some(needle) = window_title.map(str::trim).filter(|s| !s.is_empty()) {
         let lower = needle.to_ascii_lowercase();
         let windows = Window::all().map_err(|e| ExoError::InvalidInput(e.to_string()))?;

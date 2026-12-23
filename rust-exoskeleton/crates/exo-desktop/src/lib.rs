@@ -8,11 +8,22 @@ pub mod capture;
 mod clipboard;
 pub mod confirm;
 pub mod dpi_win32;
+#[cfg(target_os = "linux")]
+mod esc_linux;
 pub mod killswitch;
+#[cfg(all(test, target_os = "linux"))]
+mod linux_screen_tests;
 pub mod ocr;
+#[cfg(any(windows, target_os = "linux"))]
+pub mod orb_loop;
 pub mod orb_state;
 #[cfg(windows)]
 pub mod orb_window;
+#[cfg(target_os = "linux")]
+#[path = "orb_linux.rs"]
+pub mod orb_window;
+#[cfg(target_os = "linux")]
+mod orb_x11;
 pub mod overlay;
 pub mod overlay_sdf;
 pub mod platform;
