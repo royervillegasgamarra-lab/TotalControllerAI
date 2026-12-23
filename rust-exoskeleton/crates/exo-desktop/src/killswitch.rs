@@ -23,6 +23,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 const DOUBLE_ESC_WINDOW_MS: u64 = 800;
 const MOUSE_OPPOSITION_THRESHOLD_PX: i32 = 45;
 
+use crate::actions::DesktopMode;
+
 static CURRENT_GEN: AtomicU64 = AtomicU64::new(0);
 static ABORTED_GEN: AtomicU64 = AtomicU64::new(0);
 #[cfg(windows)]
@@ -173,6 +175,15 @@ pub struct KillSwitch {
 }
 
 impl KillSwitch {
+    /// The switch each mode needs. Every mode that touches the desktop can be aborted.
+    pub fn for_mode(mode: DesktopMode) -> Self {
+        match mode {
+            DesktopMode::Drive => Self::spawn_esc_listener(),
+            DesktopMode::Background => Self::spawn_background_listener(),
+            DesktopMode::DryRun | DesktopMode::Guide => Self::new_inactive(),
+        }
+    }
+
     pub fn new_inactive() -> Self {
         Self {
             generation: 0,
@@ -184,7 +195,17 @@ impl KillSwitch {
         }
     }
 
+    /// Watches the mouse too: for actions that take over the cursor or the keyboard.
     pub fn spawn_esc_listener() -> Self {
+        Self::listen(true)
+    }
+
+    /// Only `Esc×2`: the user keeps working with the mouse while a background action runs.
+    pub fn spawn_background_listener() -> Self {
+        Self::listen(false)
+    }
+
+    fn listen(track_mouse: bool) -> Self {
         ensure_persistent_esc_watchdog();
         #[cfg(windows)]
         LAST_ESC_MS.store(0, Ordering::SeqCst);
@@ -192,12 +213,12 @@ impl KillSwitch {
         let ks = Self {
             generation,
             local_aborted: Arc::new(AtomicBool::new(false)),
-            track_mouse: true,
+            track_mouse,
             anchor_x: AtomicI32::new(0),
             anchor_y: AtomicI32::new(0),
             has_anchor: AtomicBool::new(false),
         };
-        if let Some((cx, cy)) = read_physical_cursor() {
+        if track_mouse && let Some((cx, cy)) = read_physical_cursor() {
             ks.update_cursor_anchor(cx, cy);
         }
         ks
@@ -210,7 +231,7 @@ impl KillSwitch {
     }
 
     pub fn is_aborted(&self) -> bool {
-        if self.local_aborted.load(Ordering::SeqCst) {
+        if self.local_aborted.load(Ordering::SeqCst) || exo_core::task::is_cancelled() {
             return true;
         }
         if self.generation > 0 && ABORTED_GEN.load(Ordering::SeqCst) >= self.generation {
@@ -237,5 +258,21 @@ impl KillSwitch {
             ABORTED_GEN.store(self.generation, Ordering::SeqCst);
         }
         crate::overlay::orb_set_state(crate::overlay::OrbState::Alert, None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn background_actions_abort_on_double_esc_but_not_on_mouse_movement() {
+        let ks = KillSwitch::for_mode(DesktopMode::Background);
+        assert!(ks.generation > 0, "Esc x2 must reach background actions");
+        assert!(!ks.track_mouse && !ks.is_aborted());
+        // What the keyboard hook does on the second Esc.
+        ABORTED_GEN.store(ks.generation, Ordering::SeqCst);
+        assert!(ks.is_aborted());
+        assert_eq!(KillSwitch::for_mode(DesktopMode::DryRun).generation, 0);
     }
 }

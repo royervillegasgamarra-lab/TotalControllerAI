@@ -1121,10 +1121,9 @@ fn validate_action_tree(action: &DesktopAction) -> Result<()> {
 
 fn is_background_safe(action: &DesktopAction) -> bool {
     match action {
-        DesktopAction::Focus { .. }
-        | DesktopAction::Open { .. }
-        | DesktopAction::UiaPattern { .. }
-        | DesktopAction::Wait { .. }
+        // Focusing a control brings its window to the front.
+        DesktopAction::UiaPattern { op, .. } => !op.trim().eq_ignore_ascii_case("focus"),
+        DesktopAction::Wait { .. }
         | DesktopAction::WaitChange { .. }
         | DesktopAction::WaitText { .. }
         | DesktopAction::Highlight { .. }
@@ -1320,13 +1319,18 @@ fn execute_single_action(action: &DesktopAction, kill_switch: &KillSwitch) -> Re
                     format!("#{} '{}'", ocr.ref_id, ocr.text),
                 )
             } else if let Some(uia) = lookup_cached_uia_target(target_ref) {
+                // The window may have moved since it was observed: click where the control is now.
+                #[cfg(windows)]
+                let (x, y, w, h) = crate::uia::live_target_rect(&uia)?;
+                #[cfg(not(windows))]
+                let (x, y, w, h) = (uia.x, uia.y, uia.w, uia.h);
                 (
-                    uia.x,
-                    uia.y,
-                    uia.x - uia.w / 2,
-                    uia.y - uia.h / 2,
-                    uia.w,
-                    uia.h,
+                    x,
+                    y,
+                    x - w / 2,
+                    y - h / 2,
+                    w,
+                    h,
                     format!("#{} '{}'", uia.ref_id, uia.name),
                 )
             } else {
@@ -1380,11 +1384,16 @@ fn execute_single_action(action: &DesktopAction, kill_switch: &KillSwitch) -> Re
         }
         DesktopAction::PasteText { text } => {
             orb_pulse_work(OrbState::DesktopAct, None);
+            let saved = crate::clipboard::Saved::take();
             let bytes = clipboard_write_text(text)?;
             thread::sleep(Duration::from_millis(15));
-            let hk = current_backend().inject_hotkey("ctrl+v")?;
+            let hk = current_backend().inject_hotkey("ctrl+v");
+            // The program reads the clipboard when it gets to the keys, not before.
+            let restored = saved.is_some_and(|s| s.restore_after(Duration::from_millis(350)));
+            let hk = hk?;
             orb_pulse_impact(OrbState::DesktopAct, None);
-            Ok(format!("pasted:{bytes}_bytes:{hk}"))
+            let kept = if restored { ":clipboard_restored" } else { "" };
+            Ok(format!("pasted:{bytes}_bytes:{hk}{kept}"))
         }
         DesktopAction::WindowManage {
             title,
@@ -1633,6 +1642,73 @@ pub(crate) fn send_hotkey_win32(combo: &str) -> Result<String> {
     Ok(format!("hotkey:{combo}"))
 }
 
+/// Texts of what the action would press, and commands that it would write in a terminal or launch.
+#[derive(Debug, Default)]
+pub struct Touches {
+    pub labels: Vec<String>,
+    pub commands: Vec<String>,
+}
+
+pub fn touches(action: &DesktopAction) -> Touches {
+    let mut out = Touches::default();
+    let of_ref = |target: &str| {
+        lookup_cached_ocr_target(target)
+            .map(|t| t.text)
+            .or_else(|| lookup_cached_uia_target(target).map(|t| t.name))
+    };
+    match action {
+        DesktopAction::Sequence { steps } => {
+            for step in steps {
+                let inner = touches(step);
+                out.labels.extend(inner.labels);
+                out.commands.extend(inner.commands);
+            }
+        }
+        DesktopAction::UiaPattern { target_ref, op, .. } => {
+            if !matches!(
+                op.as_str(),
+                "set-value" | "value" | "type" | "expand" | "collapse"
+            ) {
+                out.labels.extend(of_ref(target_ref));
+            }
+        }
+        DesktopAction::ClickRef { target_ref, .. } => out.labels.extend(of_ref(target_ref)),
+        DesktopAction::ClickText { text, .. } => out.labels.push(text.clone()),
+        DesktopAction::Click {
+            x, y, normalized, ..
+        }
+        | DesktopAction::DoubleClick {
+            x, y, normalized, ..
+        } => {
+            let (x, y) = resolve_xy(*x, *y, *normalized);
+            out.labels.extend(crate::uia::label_at(x, y));
+        }
+        DesktopAction::Open { target } => out.commands.push(target.clone()),
+        DesktopAction::TypeText { text } | DesktopAction::PasteText { text } => {
+            const TERMINALS: &[&str] = &[
+                "windowsterminal",
+                "cmd",
+                "powershell",
+                "pwsh",
+                "conhost",
+                "openconsole",
+                "mintty",
+                "wezterm-gui",
+                "alacritty",
+                "gnome-terminal",
+                "konsole",
+                "xterm",
+            ];
+            let program = find_window(None).map(|w| w.process.to_ascii_lowercase());
+            if program.is_some_and(|p| TERMINALS.contains(&p.trim_end_matches(".exe"))) {
+                out.commands.push(text.clone());
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
 fn build_guide_hint(action: &DesktopAction) -> Option<GuideOverlayHint> {
     let bounds = active_normalized_bounds();
     match action {
@@ -1689,6 +1765,12 @@ pub fn dispatch_action_with_governance(
     let started = Instant::now();
     init_dpi_awareness();
 
+    if !matches!(mode, DesktopMode::DryRun | DesktopMode::Guide) && crate::confirm::is_asking() {
+        return Err(ExoError::ConstitutionalBlocked(
+            "a question to the user is open on the screen; nothing is touched until they answer"
+                .to_string(),
+        ));
+    }
     if current_backend().poll_killswitch(kill_switch) {
         return Err(ExoError::InvalidInput(
             "Desktop action aborted by Escx2 / Mouse-Opposition kill switch".to_string(),
@@ -1757,7 +1839,7 @@ pub fn dispatch_action_with_governance(
         DesktopMode::Background => {
             if !is_background_safe(&action) {
                 return Err(ExoError::PrivacyBlocked(
-                    "Background mode forbids raw cursor/keyboard hijacking; use UiaPattern (#e1..#eN) or --mode drive"
+                    "Background mode forbids taking the cursor, the keyboard or the focus (focus and open included); use UiaPattern (#e1..#eN) or --mode drive"
                         .to_string(),
                 ));
             }

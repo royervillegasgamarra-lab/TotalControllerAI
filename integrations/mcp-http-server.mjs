@@ -76,13 +76,14 @@ const READ_ONLY_CALLS = {
   tca_code_impact: true,
   tca_code_search: true,
   tca_code_cbm_query: true,
-  tca_code_lsp: true,
+  tca_code_lsp: ["apply", "false", ["false"]],
   tca_screen_observe: true,
+  tca_loop: ["action", "next", ["next", "status"]],
   tca_solve: ["mode", "tournament", ["ideate", "blueprint"]],
   tca_checkpoint: ["action", "list", ["list"]],
   tca_screen_act: ["mode", "dry-run", ["dry-run", "guide"]],
   tca_3d_studio: ["mode", "sculpt", ["guide"]],
-  tca_browser: ["op", "tabs", ["tabs", "dom-map", "screenshot"]],
+  tca_browser: ["op", "tabs", ["tabs", "dom-map", "text", "read", "wait", "console", "network", "screenshot"]],
   tca_sys_and_memory: [
     "domain",
     "health",
@@ -94,8 +95,15 @@ const READ_ONLY_CALLS = {
       "workspaces",
       "scan-projects",
       "memory-list",
+                "episodes",
       "memory-search",
       "graph-query",
+      "result",
+      "job-list",
+      "job-read",
+      "file-list",
+      "audit",
+      "help",
     ],
   ],
 };
@@ -203,15 +211,11 @@ const exoClient = new ExoskeletonMcpClient(undefined, {
 const initInfo = await exoClient.connect();
 const allTools = await exoClient.listTools();
 
-// Serialize JSON-RPC calls to respect 8 GB RAM / HeavyTaskLock ordering cleanly
-let requestQueue = Promise.resolve();
-function serialized(fn) {
-  const next = requestQueue.then(fn, fn);
-  requestQueue = next.catch(() => {});
-  return next;
-}
+// The engine orders the calls itself (`lanes.rs`). Kept here only to be able to stop them: by the
+// id the client used, or because its connection closed.
+const running = new Map();
 
-async function handleJsonRpc(msg) {
+async function handleJsonRpc(msg, res) {
   if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0") {
     return {
       jsonrpc: "2.0",
@@ -224,7 +228,9 @@ async function handleJsonRpc(msg) {
 
   // Notifications have no id -> return null (HTTP 202 Accepted)
   if (id === undefined || id === null) {
-    if (method && method.startsWith("notifications/")) {
+    if (method === "notifications/cancelled") {
+      running.get(params.requestId)?.();
+    } else if (method && method.startsWith("notifications/")) {
       exoClient.notify(method, params);
     }
     return null;
@@ -279,20 +285,28 @@ async function handleJsonRpc(msg) {
     }
   }
 
+  const { reply, cancel } = exoClient.start(method, params);
+  const onClose = () => {
+    if (!res.writableFinished) cancel("the client closed the connection");
+  };
+  running.set(id, cancel);
+  res.once("close", onClose);
   try {
-    const result = await serialized(() => exoClient.request(method, params));
-    return { jsonrpc: "2.0", id, result };
+    return { jsonrpc: "2.0", id, result: await reply };
   } catch (err) {
     return {
       jsonrpc: "2.0",
       id,
       error: { code: -32000, message: err.message || String(err) },
     };
+  } finally {
+    res.off("close", onClose);
+    if (running.get(id) === cancel) running.delete(id);
   }
 }
 
 async function buildWebInjectionPrompt(ws) {
-  const orient = await serialized(() => exoClient.callTool("tca_orient", { ws }));
+  const orient = await exoClient.callTool("tca_orient", { ws });
   const visibleTools = allTools.filter(isToolVisible);
   const toolNames = visibleTools.map((t) => `- ${t.name}: ${t.description.slice(0, 110)}`).join("\n");
 
@@ -435,7 +449,7 @@ const server = createServer(async (req, res) => {
       if (Array.isArray(body)) {
         const responses = [];
         for (const item of body) {
-          const r = await handleJsonRpc(item);
+          const r = await handleJsonRpc(item, res);
           if (r !== null) responses.push(r);
         }
         if (responses.length === 0) {
@@ -450,7 +464,7 @@ const server = createServer(async (req, res) => {
       }
 
       const rpcMethod = body?.method || "unknown";
-      const reply = await handleJsonRpc(body);
+      const reply = await handleJsonRpc(body, res);
       if (reply === null) {
         logReq(req, pathname, 202, `rpc=${rpcMethod}`);
         res.writeHead(202, { "Mcp-Session-Id": sessionId });

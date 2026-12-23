@@ -52,6 +52,27 @@ impl Fixture {
         fx
     }
 
+    fn last_record(&self) -> Value {
+        let raw = fs::read_to_string(self.paths.memory_dir.join("trajectories.jsonl"));
+        serde_json::from_str(raw.expect("ledger").lines().last().expect("record")).expect("json")
+    }
+
+    /// The whole stored output, page by page.
+    fn stored(&self, id: &Value) -> String {
+        let (mut text, mut offset) = (String::new(), json!(0));
+        while !offset.is_null() {
+            let (is_error, page) = self.call(
+                "tca_sys_and_memory",
+                json!({ "domain": "result", "id": id, "offset": offset }),
+            );
+            assert!(!is_error, "{page}");
+            assert!(page.get("budgetTruncated").is_none(), "a page always fits");
+            text.push_str(page["text"].as_str().expect("text"));
+            offset = page["nextOffset"].clone();
+        }
+        text
+    }
+
     fn call(&self, name: &str, mut args: Value) -> (bool, Value) {
         args["ws"] = json!(self.repo.to_string_lossy());
         let reply = process_mcp_message(
@@ -65,10 +86,11 @@ impl Fixture {
         let text = reply["result"]["content"][0]["text"]
             .as_str()
             .expect("text content");
-        (
-            reply["result"]["isError"].as_bool().expect("isError"),
-            serde_json::from_str(text).expect("content is valid JSON"),
-        )
+        let mut data: Value = serde_json::from_str(text).expect("content is valid JSON");
+        if let Some(code) = reply["result"]["content"][1]["text"].as_str() {
+            data["text"] = json!(code);
+        }
+        (reply["result"]["isError"].as_bool().expect("isError"), data)
     }
 
     /// Every path (directories included) with its hash, ignoring build output.
@@ -112,17 +134,13 @@ fn batch(ops: Value) -> Value {
 fn failed_batch_restores_an_identical_tree() {
     let fx = Fixture::failing_crate("rollback");
     let edit =
-        json!({ "path": "src/lib.rs", "oldText": "    a + b\n", "newText": "    a + b + 0\n" });
+        json!({ "path": "src/lib.rs", "oldText": "    a + b\n", "newText": "    a + b + 1\n" });
     let create = json!({
         "path": "src/deep/nested/new.rs", "oldText": "", "newText": "pub fn x() {}\n",
         "createIfMissing": true
     });
     let before = fx.tree();
-    for ops in [
-        json!([create.clone()]),
-        json!([edit.clone()]),
-        json!([edit, create]),
-    ] {
+    for ops in [json!([edit.clone()]), json!([edit, create])] {
         let (is_error, rep) = fx.call("tca_batch", batch(ops.clone()));
         assert_eq!(rep["ok"], false, "{ops}");
         assert_eq!(rep["rolledBack"], true, "{ops}");
@@ -151,6 +169,8 @@ fn failing_cargo_test_reports_name_location_and_message() {
     assert!(diag["line"].as_u64().expect("line") > 100);
     let msg = diag["message"].as_str().expect("message");
     assert!(msg.contains("NEEDLE_PANIC") && msg.contains("left: 2") && msg.contains("right: 3"));
+    let full = fx.stored(&step["resultId"]);
+    assert!(full.contains("NEEDLE_PANIC") && full.contains("passing_case_number_39"));
 }
 
 #[test]
@@ -200,6 +220,75 @@ fn long_exec_output_keeps_exit_code_and_tail() {
     let out = rep["stdout"].as_str().expect("stdout");
     assert!(out.trim_end().ends_with("NEEDLE_AT_END"), "{out}");
     assert!(out.contains("bytes omitted"), "{out}");
+    assert!(rep.get("budgetTruncated").is_none(), "{rep}");
+    let rec = fx.last_record();
+    assert!(rec["rawBytes"].as_u64() > Some(3 * rec["bytesOut"].as_u64().expect("bytes")));
+    let full = fx.stored(&rep["resultId"]);
+    assert_eq!(full.matches("filler").count(), 900);
+    assert!(full.ends_with("NEEDLE_AT_END"));
+}
+
+#[test]
+fn cargo_test_output_shrinks_without_losing_warnings_or_failures() {
+    let mut fx = Fixture::failing_crate("condense");
+    let lib = fx.repo.join("src/lib.rs");
+    let failing = fs::read_to_string(&lib).expect("lib");
+    let run = json!({ "domain": "exec", "command": "cargo test --offline", "timeoutMs": 60000 });
+    let extra = "#[cfg(test)]\nmod more {\n    #[test]\n    #[ignore = \"NEEDS_NET\"]\n    fn later() {}\n}\nfn never_used() {}\n";
+
+    fs::write(
+        &lib,
+        failing.replace("add(1, 1), 3", "add(1, 1), 2") + extra,
+    )
+    .expect("lib");
+    // Cargo writes to stderr; joining the streams must not turn success into failure.
+    let mut joined = run.clone();
+    joined["command"] = json!("cargo test --offline 2>&1");
+    let (is_error, rep) = fx.call("tca_sys_and_memory", joined);
+    assert!(!is_error, "{rep}");
+    let shown = format!("{}{}", rep["stdout"], rep["stderr"]);
+    for kept in ["never_used", "NEEDS_NET", "41 passed; 0 failed; 1 ignored"] {
+        assert!(shown.contains(kept), "{kept}: {rep}");
+    }
+    assert!(!shown.contains("passing_case_number"), "{rep}");
+    assert!(
+        rep["condensed"]
+            .as_str()
+            .is_some_and(|c| c.contains("41 passing lines"))
+    );
+    let rec = fx.last_record();
+    assert!(rec["rawBytes"].as_u64() > Some(2 * rec["bytesOut"].as_u64().expect("bytes")));
+    let full = fx.stored(&rep["resultId"]);
+    assert_eq!(full.matches("passing_case_number").count(), 40);
+
+    fs::write(&lib, &failing).expect("lib");
+    let (is_error, rep) = fx.call("tca_sys_and_memory", run);
+    assert!(is_error);
+    let shown = rep.to_string();
+    for kept in [
+        "NEEDLE_PANIC",
+        "left: 2",
+        "right: 3",
+        "zz_needle",
+        "1 failed",
+    ] {
+        assert!(shown.contains(kept), "{kept}: {rep}");
+    }
+
+    // Reading what is stored is still allowed when nothing else may run.
+    fx.paths.read_only = true;
+    assert!(
+        fx.stored(&rep["resultId"])
+            .contains("passing_case_number_39")
+    );
+    let (_, hits) = fx.call(
+        "tca_sys_and_memory",
+        json!({ "domain": "result", "id": rep["resultId"], "query": "needle_panic" }),
+    );
+    assert!(
+        hits["text"].as_str().is_some_and(|t| t.starts_with('L')),
+        "{hits}"
+    );
 }
 
 #[test]
@@ -262,4 +351,63 @@ fn clean_room_workspace_refuses_checkpoint_restore() {
         fs::read_to_string(fx.repo.join("a.txt")).expect("read"),
         "two\n"
     );
+}
+
+#[test]
+fn secrets_are_redacted_and_cannot_be_overwritten_by_their_placeholder() {
+    let fx = Fixture::new("secret");
+    fs::write(
+        fx.repo.join("app.conf"),
+        "say \"hi\"\nDB_PASSWORD=hunter2hunter2\nport=1\n",
+    )
+    .expect("conf");
+    let (_, seen) = fx.call(
+        "tca_code_map",
+        json!({ "target": "app.conf", "mode": "read" }),
+    );
+    let text = seen.to_string();
+    assert!(text.contains("DB_PASSWORD=[REDACTED]"), "{text}");
+    assert!(!text.contains("hunter2"), "{text}");
+
+    let before = fx.tree();
+    let (is_error, reply) = fx.call(
+        "tca_code_edit_tx",
+        json!({ "apply": true, "ops": [{
+            "path": "app.conf", "oldText": "port=1",
+            "newText": "DB_PASSWORD=[REDACTED]\nport=2"
+        }] }),
+    );
+    assert!(is_error, "{reply}");
+    assert!(
+        reply["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("secret on line 2")),
+        "{reply}"
+    );
+    assert_eq!(fx.tree(), before);
+
+    let (is_error, reply) = fx.call(
+        "tca_code_edit_tx",
+        json!({ "apply": true, "ops": [{ "path": "app.conf", "oldText": "port=1", "newText": "port=2" }] }),
+    );
+    assert!(!is_error, "{reply}");
+    let disk = fs::read_to_string(fx.repo.join("app.conf")).expect("conf");
+    assert!(disk.contains("hunter2hunter2") && disk.contains("port=2"));
+}
+
+#[test]
+fn every_call_leaves_its_cost_phase_and_error_signature() {
+    let fx = Fixture::new("metrics");
+    let (is_error, reply) = fx.call("tca_code_map", json!({ "target": "missing-1.rs" }));
+    assert!(is_error);
+    let rec = fx.last_record();
+    assert_eq!(rec["phase"], "understand");
+    assert_eq!(rec["rawBytes"], rec["bytesOut"]);
+    assert_eq!(rec["bytesOut"], reply.to_string().len());
+    assert_eq!(rec["truncated"], false);
+    assert!(rec["bytesIn"].as_u64().is_some_and(|n| n > 0));
+    let sig = rec["errorSig"].as_str().expect("signature");
+    assert!(!sig.is_empty() && !sig.contains("missing-1"), "{sig}");
+    let engine = rec["engine"].as_str().expect("engine");
+    assert!(engine.starts_with(exo_core::ENGINE_VERSION) && !engine.contains("unknown"));
 }

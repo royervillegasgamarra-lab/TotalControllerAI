@@ -12,7 +12,7 @@ import { performance } from "node:perf_hooks";
 import { spawnSync } from "node:child_process";
 import { ExoskeletonMcpClient, CONTROL_ROOT } from "../integrations/llm-agent-bridge.mjs";
 
-const client = new ExoskeletonMcpClient();
+let client = new ExoskeletonMcpClient();
 await client.connect();
 const sandbox = mkdtempSync(join(tmpdir(), "tca-outcome-suite-"));
 
@@ -127,7 +127,7 @@ try {
   const p5Alias = await client.callTool("exo_sys_and_memory", { domain: "health" });
   const p5Passed =
     !p5Create.isError &&
-    String(p5Read.data?.result?.content).includes("PY_OUTCOME_OK") &&
+    String(p5Read.data?.text).includes("PY_OUTCOME_OK") &&
     (p5Tree.data?.result?.totalReturned || 0) >= 2 &&
     p5Exec.data?.ok === true &&
     !p5Alias.isError;
@@ -185,10 +185,10 @@ try {
   let p7ClickOk = false;
   if (!p7Launch.isError && p7Launch.data?.ok) {
     const dom = await client.callTool("tca_browser", { op: "dom-map", port: cdpPort });
-    p7DomOk = dom.data?.ok === true && (dom.data?.result?.count || 0) >= 1;
+    p7DomOk = dom.data?.ok === true && (dom.data?.count || 0) >= 1;
     const clk = await client.callTool("tca_browser", { op: "click", port: cdpPort, text: "Run" });
     const ev = await client.callTool("tca_browser", { op: "eval", port: cdpPort, script: "document.title" });
-    p7ClickOk = clk.data?.ok === true && ev.data?.result?.value === "CLICKED_OK";
+    p7ClickOk = clk.data?.ok === true && ev.data?.value === "CLICKED_OK";
     await client.callTool("tca_browser", { op: "close", port: cdpPort }).catch(() => {});
   }
   const rssCheck = spawnSync("powershell", [
@@ -206,6 +206,10 @@ try {
     engineRssMb <= 500;
 
   // 3D-1 & 3D-2: Marble-Block 3-Pass Sculpting + Silhouette IoU + GLB Export + Rollback
+  // In a session of its own: after reading the screen and a page, a script would ask the user.
+  client.close();
+  client = new ExoskeletonMcpClient();
+  await client.connect();
   const d3Dir = join(sandbox, "d3_marble_sculpt");
   mkdirSync(d3Dir, { recursive: true });
   const guideRes = await client.callTool("tca_3d_studio", { ws: d3Dir, mode: "guide" });
@@ -328,7 +332,11 @@ obj.data.materials.append(mat)
       exportRes.data?.ok === true &&
       existsSync(join(d3Dir, "creature_final.glb"));
 
-    const beforeFinalSize = statSync(join(d3Dir, "creature_final.blend")).size;
+    for (const [name, data] of Object.entries({ pass1Data, pass2Data, pass3Data })) {
+      if (data.ok !== true) console.error(`3D ${name}: ${JSON.stringify(data).slice(0, 1500)}`);
+    }
+    const sizeOf = (file) => (existsSync(file) ? statSync(file).size : -1);
+    const beforeFinalSize = sizeOf(join(d3Dir, "creature_final.blend"));
     const floatingRes = await client.callTool("tca_3d_studio", {
       ws: d3Dir,
       mode: "sculpt",
@@ -345,11 +353,12 @@ obj.data.materials.append(mat)
       renderViews: false,
       script: `raise RuntimeError("Simulated bpy sculpt error")`,
     });
-    const afterFinalSize = statSync(join(d3Dir, "creature_final.blend")).size;
+    const afterFinalSize = sizeOf(join(d3Dir, "creature_final.blend"));
     d3_2Passed =
       floatingRes.data?.meshOracle?.disconnectedFloatingObjects >= 1 &&
       brokenRes.data?.ok === false &&
       brokenRes.data?.rollbackPreserved === true &&
+      beforeFinalSize > 0 &&
       beforeFinalSize === afterFinalSize;
 
     d3Details = {
@@ -398,7 +407,7 @@ obj.data.materials.append(mat)
     ],
   });
   const p8RustUpdated = readFileSync(join(p8Dir, "src", "lib.rs"), "utf8").includes("x * 2");
-  const p8Orient = await client.callTool("tca_orient", { ws: p8Dir });
+  const p8Orient = await client.callTool("tca_orient", { ws: p8Dir, detail: "full" });
   const trajPath = join(CONTROL_ROOT, "memory", "trajectories.jsonl");
   const trajBytes = existsSync(trajPath) ? statSync(trajPath).size : -1;
   // Frozen Evaluator SHA-256 guard must reject any patch tampering with benchmarks/run-outcome-tests.mjs

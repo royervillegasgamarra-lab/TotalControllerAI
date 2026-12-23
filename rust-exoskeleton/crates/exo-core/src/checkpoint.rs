@@ -433,10 +433,16 @@ fn restore_entries(paths: &ControlPaths, id: &str, only_explicit: bool) -> Resul
         let dest = base_dir.join(&entry.path);
         if entry.existed {
             let src = cp_dir.join("files").join(&entry.path);
+            if entry.sha256.is_some() && sha256_file(&dest) == entry.sha256 {
+                restored.push(entry.path.clone());
+                continue;
+            }
+            // Not `fs::copy`: on Windows it also brings back the old date, and compilers that
+            // look at dates would go on using what they built from the undone version.
             let outcome = dest
                 .parent()
                 .map_or(Ok(()), fs::create_dir_all)
-                .and_then(|()| fs::copy(&src, &dest));
+                .and_then(|()| fs::write(&dest, fs::read(&src)?));
             match outcome {
                 Err(err) => failures.push(format!("{}: {err}", entry.path)),
                 Ok(_) if entry.sha256.is_some() && sha256_file(&dest) != entry.sha256 => {

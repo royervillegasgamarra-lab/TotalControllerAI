@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::privacy::{elide_middle, redact_secrets, truncate_utf8_budget};
+use crate::privacy::{elide_middle, redact_json, truncate_utf8_budget};
 use crate::{ExoError, Result};
 
 /// Default hard budget for MCP / CLI tool outputs aimed at an LLM context window (6 KiB).
@@ -156,17 +156,11 @@ fn elide_json_strings(val: &mut Value, max_bytes: usize, critical: bool) {
     }
 }
 
-/// Redacts secrets from the serialized form. When redaction would break the JSON, the value is
-/// kept as it is and measured at its real size.
-fn redact_and_measure(value: Value) -> (Value, usize) {
-    let Ok(raw) = serde_json::to_string(&value) else {
-        return (value, 0);
-    };
-    let clean = redact_secrets(&raw);
-    match serde_json::from_str(&clean) {
-        Ok(parsed) => (parsed, clean.len()),
-        Err(_) => (value, raw.len()),
-    }
+/// Redacts every text of the value and measures the result as it will be sent.
+fn redact_and_measure(mut value: Value) -> (Value, usize) {
+    redact_json(&mut value);
+    let size = serde_json::to_string(&value).map_or(0, |raw| raw.len());
+    (value, size)
 }
 
 /// Enforces a strict byte budget and secret redaction on any JSON Value destined for an LLM agent.
@@ -217,7 +211,7 @@ pub fn enforce_json_budget(value: Value, max_bytes: usize) -> Value {
     }
 
     let raw = serde_json::to_string(&value).unwrap_or_default();
-    let (preview, _) = truncate_utf8_budget(&redact_secrets(&raw), budget.saturating_sub(180));
+    let (preview, _) = truncate_utf8_budget(&raw, budget.saturating_sub(180));
     json!({
         "budgetTruncated": true,
         "originalBytes": original_bytes,
@@ -309,8 +303,24 @@ mod tests {
 
     #[test]
     fn json_budget_applies_even_when_redaction_would_break_the_json() {
-        let payload = json!({ "content": format!("let password=1;{}", "y".repeat(20_000)) });
+        let payload = json!({ "content": format!("x password=1;{}", "y".repeat(20_000)) });
         let bounded = enforce_json_budget(payload, 2_000);
         assert!(serde_json::to_string(&bounded).expect("json").len() <= 2_000);
+    }
+
+    #[test]
+    fn secrets_never_pass_because_of_quotes_or_newlines_around_them() {
+        let payload = json!({
+            "stdout": "a \"quoted\" line\nDB_PASSWORD=hunter2hunter2\nthe \"end\"",
+            "nested": [{ "apiKey": "abcdef123456" }],
+            "exitCode": 0
+        });
+        let clean = enforce_json_budget(payload, 6 * 1024);
+        assert_eq!(
+            clean["stdout"],
+            "a \"quoted\" line\nDB_PASSWORD=[REDACTED]\nthe \"end\""
+        );
+        assert_eq!(clean["nested"][0]["apiKey"], "[REDACTED]");
+        assert_eq!(clean["exitCode"], 0);
     }
 }

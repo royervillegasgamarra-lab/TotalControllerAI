@@ -31,6 +31,13 @@ pub enum OrbState {
     Sculpt3D = 5,
     SelfEvolve = 6,
     Alert = 7,
+    Reading = 8,
+    Compiling = 9,
+    Testing = 10,
+    Executing = 11,
+    /// Nothing goes on until the user answers.
+    Waiting = 12,
+    Done = 13,
 }
 
 impl OrbState {
@@ -43,6 +50,12 @@ impl OrbState {
             5 => Self::Sculpt3D,
             6 => Self::SelfEvolve,
             7 => Self::Alert,
+            8 => Self::Reading,
+            9 => Self::Compiling,
+            10 => Self::Testing,
+            11 => Self::Executing,
+            12 => Self::Waiting,
+            13 => Self::Done,
             _ => Self::Idle,
         }
     }
@@ -75,6 +88,8 @@ pub struct OrbRenderParams {
     pub reach_y: f32,
     /// Instantaneous strike/completion ripple intensity `0.0` (none) .. `1.0` (fresh impact burst)
     pub impact_pulse: f32,
+    /// Part of the work done, `0.0..=1.0`, drawn as an arc around the sphere
+    pub progress: Option<f32>,
     pub order: PixelOrder,
 }
 
@@ -91,6 +106,7 @@ impl Default for OrbRenderParams {
             reach_x: 0.0,
             reach_y: 0.0,
             impact_pulse: 0.0,
+            progress: None,
             order: PixelOrder::RgbaPremul,
         }
     }
@@ -512,6 +528,11 @@ fn scene_3d() -> &'static OrbScene3D {
     SCENE.get_or_init(build_scene_3d)
 }
 
+/// Colour of a state, as used by the sphere and by its label.
+pub fn accent_rgb(state: OrbState) -> [f32; 3] {
+    state_palette(state).1
+}
+
 /// Returns `(deep_rgb, primary_rgb, secondary_rgb, hot_core_rgb)` in `0.0..=1.0`.
 fn state_palette(state: OrbState) -> ([f32; 3], [f32; 3], [f32; 3], [f32; 3]) {
     match state {
@@ -522,46 +543,82 @@ fn state_palette(state: OrbState) -> ([f32; 3], [f32; 3], [f32; 3], [f32; 3]) {
             [1.00, 0.96, 0.86],
         ),
         OrbState::Thinking => (
-            [0.82, 0.38, 0.08],
-            [1.00, 0.76, 0.28],
-            [1.00, 0.90, 0.58],
-            [1.00, 0.99, 0.92],
+            [0.07, 0.22, 0.78],
+            [0.30, 0.56, 1.00],
+            [0.62, 0.80, 1.00],
+            [0.94, 0.97, 1.00],
+        ),
+        OrbState::Reading => (
+            [0.03, 0.42, 0.62],
+            [0.16, 0.82, 1.00],
+            [0.62, 0.95, 1.00],
+            [0.94, 1.00, 1.00],
         ),
         OrbState::CodeAst => (
-            [0.18, 0.56, 0.34],
-            [0.98, 0.74, 0.28],
-            [0.24, 0.96, 0.68],
-            [0.95, 1.00, 0.94],
+            [0.34, 0.10, 0.74],
+            [0.66, 0.42, 1.00],
+            [0.88, 0.70, 1.00],
+            [0.98, 0.94, 1.00],
+        ),
+        OrbState::Compiling => (
+            [0.74, 0.40, 0.02],
+            [1.00, 0.74, 0.14],
+            [1.00, 0.90, 0.50],
+            [1.00, 0.99, 0.90],
+        ),
+        OrbState::Testing => (
+            [0.28, 0.54, 0.03],
+            [0.66, 0.96, 0.20],
+            [0.86, 1.00, 0.56],
+            [0.98, 1.00, 0.92],
+        ),
+        OrbState::Executing => (
+            [0.24, 0.32, 0.50],
+            [0.62, 0.74, 0.94],
+            [0.86, 0.92, 1.00],
+            [0.98, 0.99, 1.00],
         ),
         OrbState::DesktopAct => (
-            [0.12, 0.46, 0.88],
-            [0.98, 0.72, 0.28],
-            [0.28, 0.84, 1.00],
-            [0.95, 0.98, 1.00],
+            [0.02, 0.48, 0.46],
+            [0.14, 0.92, 0.84],
+            [0.60, 1.00, 0.94],
+            [0.93, 1.00, 0.98],
         ),
         OrbState::BrowserCdp => (
-            [0.08, 0.52, 0.54],
+            [0.04, 0.38, 0.56],
+            [0.18, 0.76, 0.92],
             [0.98, 0.72, 0.32],
-            [0.20, 0.92, 0.88],
-            [0.92, 1.00, 0.98],
+            [0.94, 0.99, 1.00],
         ),
         OrbState::Sculpt3D => (
             [0.78, 0.24, 0.05],
-            [1.00, 0.58, 0.14],
-            [1.00, 0.84, 0.36],
+            [1.00, 0.54, 0.14],
+            [1.00, 0.80, 0.42],
             [1.00, 0.96, 0.85],
         ),
         OrbState::SelfEvolve => (
-            [0.64, 0.16, 0.56],
-            [1.00, 0.74, 0.18],
-            [0.96, 0.36, 0.88],
-            [1.00, 0.97, 0.88],
+            [0.64, 0.10, 0.48],
+            [1.00, 0.36, 0.80],
+            [1.00, 0.74, 0.30],
+            [1.00, 0.95, 0.96],
+        ),
+        OrbState::Waiting => (
+            [0.50, 0.50, 0.56],
+            [0.94, 0.94, 1.00],
+            [1.00, 1.00, 1.00],
+            [1.00, 1.00, 1.00],
         ),
         OrbState::Alert => (
             [0.72, 0.06, 0.12],
             [1.00, 0.22, 0.22],
             [1.00, 0.60, 0.22],
             [1.00, 0.92, 0.90],
+        ),
+        OrbState::Done => (
+            [0.05, 0.50, 0.20],
+            [0.22, 0.94, 0.48],
+            [0.66, 1.00, 0.74],
+            [0.95, 1.00, 0.96],
         ),
     }
 }
@@ -779,6 +836,12 @@ pub fn render_orb_frame(buf: &mut [u8; ORB_BUF_BYTES], params: &OrbRenderParams)
         OrbState::Sculpt3D => (1.15_f32, 1.10 + 0.18 * (phase * 2.2).sin()),
         OrbState::SelfEvolve => (1.85_f32, 1.16 + 0.22 * (phase * 3.6).sin()),
         OrbState::Alert => (2.35_f32, 0.95 + 0.45 * (phase * 7.5).sin().abs()),
+        OrbState::Reading => (0.95_f32, 1.02 + 0.10 * (phase * 2.0).sin()),
+        OrbState::Compiling => (2.05_f32, 1.08 + 0.14 * (phase * 3.0).sin()),
+        OrbState::Testing => (1.40_f32, 1.06 + 0.16 * (phase * 3.4).sin()),
+        OrbState::Executing => (1.60_f32, 1.04 + 0.16 * (phase * 2.6).sin()),
+        OrbState::Waiting => (0.12_f32, 0.85 + 0.40 * (phase * 2.0).sin().abs()),
+        OrbState::Done => (0.70_f32, 1.12),
     };
     let pulse_gain = pulse_gain + impact * 0.32;
 
@@ -943,6 +1006,58 @@ pub fn render_orb_frame(buf: &mut [u8; ORB_BUF_BYTES], params: &OrbRenderParams)
                 half + c1 * ring_r,
                 half + s1 * ring_r,
                 ring_intensity,
+                250,
+            );
+        }
+    }
+
+    // 4c. What tells the phases apart at a glance: a sweep while reading, turning arcs while
+    // compiling, a blinking ring while waiting, and the progress arc whenever it is known.
+    let mut arc = |radius: f32, from: f32, sweep: f32, intensity: f32| {
+        let steps = ((sweep.abs() * radius / 5.0) as usize).max(1);
+        for s in 0..steps {
+            let a0 = from + sweep * s as f32 / steps as f32;
+            let a1 = from + sweep * (s + 1) as f32 / steps as f32;
+            splat_aa_line(
+                &mut energy,
+                &mut accent_buf,
+                half + a0.cos() * radius,
+                half + a0.sin() * radius,
+                half + a1.cos() * radius,
+                half + a1.sin() * radius,
+                intensity * vis,
+                250,
+            );
+        }
+    };
+    match (params.state, params.progress) {
+        (_, Some(done)) => {
+            arc(63.0, -PI * 0.5, TAU, 60.0);
+            arc(63.0, -PI * 0.5, TAU * done.clamp(0.0, 1.0), 460.0);
+            arc(61.5, -PI * 0.5, TAU * done.clamp(0.0, 1.0), 300.0);
+        }
+        (OrbState::Compiling | OrbState::Executing, None) => {
+            for k in 0..3 {
+                arc(62.0, phase * 2.4 + k as f32 * TAU / 3.0, 1.1, 330.0);
+            }
+        }
+        (OrbState::Waiting, None) => {
+            arc(60.0, 0.0, TAU, 420.0 * (phase * 2.0).sin().abs());
+        }
+        _ => {}
+    }
+    if params.state == OrbState::Reading {
+        let y = (phase * 1.9).sin() * 44.0;
+        let width = (50.0_f32 * 50.0 - y * y).max(0.0).sqrt();
+        for (dy, gain) in [(-1.5, 150.0), (0.0, 430.0), (1.5, 150.0)] {
+            splat_aa_line(
+                &mut energy,
+                &mut accent_buf,
+                half - width,
+                half + y + dy,
+                half + width,
+                half + y + dy,
+                gain * vis,
                 250,
             );
         }
