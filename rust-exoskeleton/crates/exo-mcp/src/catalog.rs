@@ -393,6 +393,8 @@ pub fn help(topic: &str) -> Result<&'static str, String> {
     let mut names = Vec::new();
     for section in HELP.split("\n## ").skip(1) {
         let (name, text) = section.split_once('\n').unwrap_or((section, ""));
+        // Git may have checked the file out with Windows line endings.
+        let name = name.trim_end();
         if name == wanted || name == topic.trim() {
             return Ok(text.trim());
         }

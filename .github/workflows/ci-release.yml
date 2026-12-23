@@ -32,11 +32,13 @@ jobs:
           components: rustfmt, clippy
 
       - name: Format, Clippy (-D warnings), and Unit Tests
+        # PowerShell would go on after a failed command; bash stops.
+        shell: bash
         working-directory: rust-exoskeleton
         run: |
           cargo fmt --all -- --check
           cargo clippy --workspace --all-targets -- -D warnings
-          cargo test --workspace
+          cargo test --workspace --no-fail-fast
 
       - name: Build Optimized Release Binary
         working-directory: rust-exoskeleton
@@ -127,7 +129,7 @@ jobs:
           cargo fmt --all -- --check
           cargo check --workspace
           cargo clippy --workspace --all-targets -- -D warnings
-          cargo test --workspace
+          cargo test --workspace --no-fail-fast
 
       - name: Build Optimized Linux Release Binary
         working-directory: rust-exoskeleton

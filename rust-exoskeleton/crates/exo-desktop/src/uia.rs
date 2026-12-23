@@ -157,11 +157,13 @@ pub fn load_uia_snapshot_from_file(
 
 /// Gives a control the reference it already had, so one that the model remembers never comes to mean
 /// another control. New ones get numbers not used before in the same window.
+#[cfg(windows)]
 pub(crate) struct RefNames {
     known: HashMap<Vec<i32>, String>,
     next: usize,
 }
 
+#[cfg(windows)]
 impl RefNames {
     pub(crate) fn for_window(hwnd: isize) -> Self {
         let before = active_uia_targets_map();
@@ -184,6 +186,7 @@ impl RefNames {
     }
 }
 
+#[cfg(windows)]
 impl CachedUiaTarget {
     fn number(&self) -> usize {
         self.ref_id.trim_start_matches('e').parse().unwrap_or(0)
