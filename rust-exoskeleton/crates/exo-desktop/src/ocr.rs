@@ -84,9 +84,91 @@ pub(crate) fn store_ocr_targets(source: &str, targets: Vec<OcrTarget>) {
     }
 }
 
-pub(crate) fn capture_surface_for_ocr(
+/// Detects the Windows `xcap::Window::capture_image()` DPI artifact where a physical `W×H` buffer
+/// has its actual window content rendered in the top-left `(W/scale)×(H/scale)` quadrant while the
+/// right and bottom strips remain solid black/transparent. Returns `Some((content_w, content_h))`
+/// only when `scale_factor > 1.02`, both strips are `>= 98%` empty, and the inner quadrant has
+/// visible pixels (never altering full-bleed native captures or solid-black windows).
+pub fn detect_dpi_shrunk_window_content(
+    img: &xcap::image::RgbaImage,
+    scale_factor: f32,
+) -> Option<(u32, u32)> {
+    if !scale_factor.is_finite() || scale_factor <= 1.02 {
+        return None;
+    }
+    let (w, h) = img.dimensions();
+    if w < 32 || h < 32 {
+        return None;
+    }
+    let content_w = ((w as f64) / (scale_factor as f64)).round() as u32;
+    let content_h = ((h as f64) / (scale_factor as f64)).round() as u32;
+    if content_w < 16 || content_h < 16 || content_w + 8 >= w || content_h + 8 >= h {
+        return None;
+    }
+
+    let is_empty_px = |px: &xcap::image::Rgba<u8>| -> bool {
+        px.0[3] == 0 || (px.0[0] <= 2 && px.0[1] <= 2 && px.0[2] <= 2)
+    };
+
+    let sample_strip_empty_ratio = |x0: u32, x1: u32, y0: u32, y1: u32| -> f64 {
+        let cols = 12u32;
+        let rows = 12u32;
+        let mut total = 0u32;
+        let mut empty = 0u32;
+        let span_x = x1.saturating_sub(x0).max(1);
+        let span_y = y1.saturating_sub(y0).max(1);
+        for ry in 0..rows {
+            let py = (y0 + (ry * span_y) / rows).min(h - 1);
+            for rx in 0..cols {
+                let px = (x0 + (rx * span_x) / cols).min(w - 1);
+                total += 1;
+                if is_empty_px(img.get_pixel(px, py)) {
+                    empty += 1;
+                }
+            }
+        }
+        empty as f64 / total.max(1) as f64
+    };
+
+    // Skip past potential 8-16 px maximized DWM window borders right outside `(content_w, content_h)`
+    let right_gap = w.saturating_sub(content_w);
+    let bottom_gap = h.saturating_sub(content_h);
+    let margin_x = (right_gap / 6)
+        .clamp(4, 36)
+        .min(right_gap.saturating_sub(2));
+    let margin_y = (bottom_gap / 6)
+        .clamp(4, 36)
+        .min(bottom_gap.saturating_sub(2));
+
+    let right_empty = sample_strip_empty_ratio(content_w + margin_x, w - 1, 0, h - 1);
+    if right_empty < 0.98 {
+        return None;
+    }
+    let bottom_empty = sample_strip_empty_ratio(0, w - 1, content_h + margin_y, h - 1);
+    if bottom_empty < 0.98 {
+        return None;
+    }
+
+    // Confirm the inner quadrant actually contains non-black pixels (avoid false positives on blank frames)
+    let inner_empty = sample_strip_empty_ratio(0, content_w - 1, 0, content_h - 1);
+    if inner_empty >= 0.995 {
+        return None;
+    }
+
+    Some((content_w, content_h))
+}
+
+/// Computes inverse X/Y scale multipliers mapping OCR bitmap coordinates back to physical screen pixels.
+pub fn compute_ocr_inv_scales(orig_w: u32, orig_h: u32, ocr_w: u32, ocr_h: u32) -> (f64, f64) {
+    (
+        orig_w.max(1) as f64 / ocr_w.max(1) as f64,
+        orig_h.max(1) as f64 / ocr_h.max(1) as f64,
+    )
+}
+
+pub(crate) fn capture_surface_for_ocr_with_scale(
     window_title: Option<&str>,
-) -> Result<(String, i32, i32, xcap::image::RgbaImage)> {
+) -> Result<(String, i32, i32, xcap::image::RgbaImage, f32)> {
     init_dpi_awareness();
     if let Some(needle) = window_title.map(str::trim).filter(|s| !s.is_empty()) {
         let lower = needle.to_ascii_lowercase();
@@ -99,10 +181,14 @@ pub(crate) fn capture_surface_for_ocr(
             if title.to_ascii_lowercase().contains(&lower) {
                 let wx = w.x().unwrap_or(0);
                 let wy = w.y().unwrap_or(0);
+                let scale_factor = w
+                    .current_monitor()
+                    .and_then(|m| m.scale_factor())
+                    .unwrap_or(1.0);
                 let img = w
                     .capture_image()
                     .map_err(|e| ExoError::InvalidInput(format!("Window capture failed: {e}")))?;
-                return Ok((format!("window:{title}"), wx, wy, img));
+                return Ok((format!("window:{title}"), wx, wy, img, scale_factor));
             }
         }
         return Err(ExoError::NotFound(format!(
@@ -117,10 +203,19 @@ pub(crate) fn capture_surface_for_ocr(
         .ok_or_else(|| ExoError::NotFound("No primary monitor found for OCR".to_string()))?;
     let mx = primary.x().unwrap_or(0);
     let my = primary.y().unwrap_or(0);
+    let scale_factor = primary.scale_factor().unwrap_or(1.0);
     let img = primary
         .capture_image()
         .map_err(|e| ExoError::InvalidInput(format!("Monitor capture failed: {e}")))?;
-    Ok(("primary-monitor".to_string(), mx, my, img))
+    Ok(("primary-monitor".to_string(), mx, my, img, scale_factor))
+}
+
+#[cfg(not(windows))]
+pub(crate) fn capture_surface_for_ocr(
+    window_title: Option<&str>,
+) -> Result<(String, i32, i32, xcap::image::RgbaImage)> {
+    let (source, ox, oy, img, _scale) = capture_surface_for_ocr_with_scale(window_title)?;
+    Ok((source, ox, oy, img))
 }
 
 #[cfg(windows)]
@@ -133,7 +228,8 @@ pub(crate) fn observe_screen_ocr_win32(
     use windows::Security::Cryptography::CryptographicBuffer;
 
     let started = Instant::now();
-    let (source, origin_x, origin_y, mut img) = capture_surface_for_ocr(window_title)?;
+    let (source, origin_x, origin_y, mut img, scale_factor) =
+        capture_surface_for_ocr_with_scale(window_title)?;
 
     let engine = OcrEngine::TryCreateFromUserProfileLanguages().map_err(|e| {
         ExoError::InvalidInput(format!("Windows.Media.Ocr engine unavailable: {e}"))
@@ -141,19 +237,26 @@ pub(crate) fn observe_screen_ocr_win32(
     let max_dim = OcrEngine::MaxImageDimension().unwrap_or(2600).max(512);
     let orig_w = img.width().max(1);
     let orig_h = img.height().max(1);
-    let mut inv_scale_x = 1.0_f64;
-    let mut inv_scale_y = 1.0_f64;
 
-    if orig_w > max_dim || orig_h > max_dim {
-        let ratio = (max_dim as f64 / orig_w as f64).min(max_dim as f64 / orig_h as f64);
-        let new_w = ((orig_w as f64 * ratio).floor() as u32).max(1);
-        let new_h = ((orig_h as f64 * ratio).floor() as u32).max(1);
+    // Strip black DPI padding on Windows `PrintWindow` captures so OCR runs faster on the real
+    // content sub-rect and `compute_ocr_inv_scales` maps coordinates 1:1 back to physical pixels.
+    if source.starts_with("window:")
+        && let Some((cw, ch)) = detect_dpi_shrunk_window_content(&img, scale_factor)
+    {
+        img = imageops::crop_imm(&img, 0, 0, cw, ch).to_image();
+    }
+
+    let cur_w = img.width().max(1);
+    let cur_h = img.height().max(1);
+    if cur_w > max_dim || cur_h > max_dim {
+        let ratio = (max_dim as f64 / cur_w as f64).min(max_dim as f64 / cur_h as f64);
+        let new_w = ((cur_w as f64 * ratio).floor() as u32).max(1);
+        let new_h = ((cur_h as f64 * ratio).floor() as u32).max(1);
         img = imageops::resize(&img, new_w, new_h, imageops::FilterType::Triangle);
-        inv_scale_x = orig_w as f64 / new_w as f64;
-        inv_scale_y = orig_h as f64 / new_h as f64;
     }
 
     let (w, h) = img.dimensions();
+    let (inv_scale_x, inv_scale_y) = compute_ocr_inv_scales(orig_w, orig_h, w, h);
     // Convert RGBA8 -> BGRA8 in-place (zero extra multi-MB allocation, zero disk PNG I/O!)
     let mut bgra = img.into_raw();
     for px in bgra.as_chunks_mut::<4>().0 {
@@ -364,5 +467,48 @@ where
             )));
         }
         thread::sleep(Duration::from_millis(220));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xcap::image::{Rgba, RgbaImage};
+
+    #[test]
+    fn detects_dpi_shrunk_window_capture_and_restores_physical_ocr_coords() {
+        // Simulate a 1250x1000 physical window at 1.25x DPI where PrintWindow painted content
+        // into the top-left 1000x800 sub-rect plus an 8px DWM border, leaving outer strips transparent.
+        let mut shrunk = RgbaImage::from_pixel(1250, 1000, Rgba([0, 0, 0, 0]));
+        for y in 0..808 {
+            for x in 0..1008 {
+                let px = if x < 1000 && y < 800 {
+                    Rgba([245, 245, 245, 255])
+                } else {
+                    Rgba([38, 29, 30, 255])
+                };
+                shrunk.put_pixel(x, y, px);
+            }
+        }
+
+        let detected = detect_dpi_shrunk_window_content(&shrunk, 1.25);
+        assert_eq!(detected, Some((1000, 800)));
+
+        let (sx, sy) = compute_ocr_inv_scales(1250, 1000, 1000, 800);
+        assert!((sx - 1.25).abs() < 1e-6);
+        assert!((sy - 1.25).abs() < 1e-6);
+        assert_eq!((458.0 * sx).round() as i32, 573);
+        assert_eq!((138.0 * sy).round() as i32, 173);
+
+        // At 1.0x DPI, no scaling should trigger
+        assert_eq!(detect_dpi_shrunk_window_content(&shrunk, 1.0), None);
+
+        // Full-bleed native capture (no black padding strips) must NOT be scaled
+        let full = RgbaImage::from_pixel(1250, 1000, Rgba([240, 240, 240, 255]));
+        assert_eq!(detect_dpi_shrunk_window_content(&full, 1.25), None);
+
+        // Completely black window must NOT trigger false positive
+        let blank = RgbaImage::from_pixel(1250, 1000, Rgba([0, 0, 0, 255]));
+        assert_eq!(detect_dpi_shrunk_window_content(&blank, 1.25), None);
     }
 }

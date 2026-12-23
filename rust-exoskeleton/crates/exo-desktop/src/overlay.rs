@@ -24,7 +24,9 @@ use std::thread;
 use std::time::Duration;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use crate::dpi_win32::{VirtualScreen, primary_monitor_bounds, virtual_screen_bounds};
+use crate::dpi_win32::VirtualScreen;
+#[cfg(windows)]
+use crate::dpi_win32::{primary_monitor_bounds, virtual_screen_bounds};
 use crate::overlay_sdf::render_orb_frame;
 pub use crate::overlay_sdf::{ORB_BUF_BYTES, ORB_DIM, OrbRenderParams, OrbState, PixelOrder};
 

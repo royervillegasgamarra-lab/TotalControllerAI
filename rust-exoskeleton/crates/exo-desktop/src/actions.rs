@@ -28,9 +28,11 @@ use crate::capture::{
     capture_raw_frame, fast_screen_dhash_probe, stitch_2x2_contact_grid_jpeg,
     trim_working_set_if_windows, wait_for_visual_settle,
 };
+#[cfg(windows)]
+use crate::dpi_win32::virtual_screen_bounds;
 use crate::dpi_win32::{
     VirtualScreen, active_normalized_bounds, find_window, focus_window_by_hwnd, init_dpi_awareness,
-    manage_window, normalize_coord, virtual_screen_bounds,
+    manage_window, normalize_coord,
 };
 use crate::killswitch::KillSwitch;
 use crate::ocr::{find_ocr_text_target, lookup_cached_ocr_target, wait_for_ocr_text};
