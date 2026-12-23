@@ -306,11 +306,20 @@ fn linux_inject_click(x: i32, y: i32, button: &str, kill_switch: &KillSwitch) ->
         ));
     }
     let is_right = button.eq_ignore_ascii_case("right");
+    let is_middle = button.eq_ignore_ascii_case("middle")
+        || button.eq_ignore_ascii_case("mid")
+        || button.eq_ignore_ascii_case("mmb");
 
     if is_wayland_session()
         && let Some(ydo) = find_tool_binary(&[], &["ydotool"])
     {
-        let btn_code = if is_right { "0xC1" } else { "0xC0" };
+        let btn_code = if is_right {
+            "0xC1"
+        } else if is_middle {
+            "0xC2"
+        } else {
+            "0xC0"
+        };
         let mv = Command::new(&ydo)
             .args([
                 "mousemove",
@@ -335,7 +344,13 @@ fn linux_inject_click(x: i32, y: i32, button: &str, kill_switch: &KillSwitch) ->
     }
 
     if let Some(xdo) = find_tool_binary(&[], &["xdotool"]) {
-        let btn_num = if is_right { "3" } else { "1" };
+        let btn_num = if is_right {
+            "3"
+        } else if is_middle {
+            "2"
+        } else {
+            "1"
+        };
         let status = Command::new(&xdo)
             .args([
                 "mousemove",

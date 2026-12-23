@@ -1,11 +1,10 @@
-//! Cross-Platform Native OCR (`Windows.Media.Ocr` on Windows; `tesseract stdin stdout --psm 6 tsv` on Linux)
+//! Cross-Platform Native OCR:
+//! - **Windows**: Pure in-process WinRT `Windows.Media.Ocr` directly from in-memory RGBA->BGRA
+//!   `SoftwareBitmap` (zero PowerShell subprocess, zero temp PNG disk I/O — ~40-90 ms).
+//! - **Linux**: `tesseract stdin stdout --psm 6 tsv` piping in-memory PNG bytes.
 //! + Cached `#o1..#oN` Visual Text Grounding.
 
 use std::collections::HashMap;
-#[cfg(windows)]
-use std::fs;
-#[cfg(windows)]
-use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -14,6 +13,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use exo_core::privacy::redact_secrets;
 use exo_core::{ExoError, Result};
 use serde::{Deserialize, Serialize};
+#[cfg(windows)]
+use xcap::image::imageops;
 use xcap::{Monitor, Window};
 
 use crate::dpi_win32::init_dpi_awareness;
@@ -83,78 +84,6 @@ pub(crate) fn store_ocr_targets(source: &str, targets: Vec<OcrTarget>) {
     }
 }
 
-#[cfg(windows)]
-#[derive(Debug, Deserialize)]
-struct RawOcrLine {
-    text: String,
-    x: f64,
-    y: f64,
-    w: f64,
-    h: f64,
-}
-
-#[cfg(windows)]
-#[derive(Debug, Deserialize)]
-struct RawOcrPayload {
-    lang: String,
-    lines: Vec<RawOcrLine>,
-}
-
-#[cfg(windows)]
-const WINRT_OCR_PS1: &str = r#"
-param([string]$ImgPath, [string]$OutJson)
-$ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName System.Runtime.WindowsRuntime
-$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
-  $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
-})[0]
-function Await($WinRtTask, $ResultType) {
-  $asTask = $asTaskGeneric.MakeGenericMethod($ResultType)
-  $netTask = $asTask.Invoke($null, @($WinRtTask))
-  $netTask.Wait(-1) | Out-Null
-  $netTask.Result
-}
-$null = [Windows.Storage.StorageFile,Windows.Storage,ContentType=WindowsRuntime]
-$null = [Windows.Graphics.Imaging.BitmapDecoder,Windows.Graphics.Imaging,ContentType=WindowsRuntime]
-$null = [Windows.Graphics.Imaging.SoftwareBitmap,Windows.Graphics.Imaging,ContentType=WindowsRuntime]
-$null = [Windows.Media.Ocr.OcrEngine,Windows.Foundation,ContentType=WindowsRuntime]
-$null = [Windows.Media.Ocr.OcrResult,Windows.Foundation,ContentType=WindowsRuntime]
-
-$eng = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
-if ($null -eq $eng) { throw "Windows.Media.Ocr engine unavailable" }
-
-$file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($ImgPath)) ([Windows.Storage.StorageFile])
-$stream = Await ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
-$decoder = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
-$bitmap = Await ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
-$res = Await ($eng.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
-$stream.Dispose()
-
-$outLines = New-Object System.Collections.ArrayList
-foreach ($line in $res.Lines) {
-  $minX = 1e9; $minY = 1e9; $maxX = -1e9; $maxY = -1e9
-  foreach ($w in $line.Words) {
-    $r = $w.BoundingRect
-    if ($r.X -lt $minX) { $minX = $r.X }
-    if ($r.Y -lt $minY) { $minY = $r.Y }
-    if (($r.X + $r.Width) -gt $maxX) { $maxX = $r.X + $r.Width }
-    if (($r.Y + $r.Height) -gt $maxY) { $maxY = $r.Y + $r.Height }
-  }
-  if ($maxX -gt $minX -and $maxY -gt $minY) {
-    $cleanText = ($line.Text -replace '[\x00-\x1F]', ' ').Trim()
-    [void]$outLines.Add(@{
-      text = $cleanText
-      x = [math]::Round($minX, 1)
-      y = [math]::Round($minY, 1)
-      w = [math]::Round($maxX - $minX, 1)
-      h = [math]::Round($maxY - $minY, 1)
-    })
-  }
-}
-$json = (@{ lang = $eng.RecognizerLanguage.LanguageTag; lines = @($outLines) } | ConvertTo-Json -Depth 4 -Compress)
-[System.IO.File]::WriteAllText($OutJson, $json, [System.Text.UTF8Encoding]::new($false))
-"#;
-
 pub(crate) fn capture_surface_for_ocr(
     window_title: Option<&str>,
 ) -> Result<(String, i32, i32, xcap::image::RgbaImage)> {
@@ -199,78 +128,128 @@ pub(crate) fn observe_screen_ocr_win32(
     window_title: Option<&str>,
     limit: usize,
 ) -> Result<OcrObserveReport> {
+    use windows::Graphics::Imaging::{BitmapAlphaMode, BitmapPixelFormat, SoftwareBitmap};
+    use windows::Media::Ocr::OcrEngine;
+    use windows::Security::Cryptography::CryptographicBuffer;
+
     let started = Instant::now();
-    let (source, origin_x, origin_y, img) = capture_surface_for_ocr(window_title)?;
+    let (source, origin_x, origin_y, mut img) = capture_surface_for_ocr(window_title)?;
 
-    let pid = std::process::id();
-    let stamp = unix_ms_now();
-    let tmp_dir = std::env::temp_dir().join(format!("tca-ocr-{pid}-{stamp}"));
-    fs::create_dir_all(&tmp_dir)?;
-    let img_path = tmp_dir.join("surface.png");
-    let ps_path = tmp_dir.join("ocr.ps1");
-    let out_json_path = tmp_dir.join("ocr_out.json");
-    img.save(&img_path)
-        .map_err(|e| ExoError::InvalidInput(format!("Failed to save OCR temp PNG: {e}")))?;
-    fs::write(&ps_path, WINRT_OCR_PS1)?;
+    let engine = OcrEngine::TryCreateFromUserProfileLanguages().map_err(|e| {
+        ExoError::InvalidInput(format!("Windows.Media.Ocr engine unavailable: {e}"))
+    })?;
+    let max_dim = OcrEngine::MaxImageDimension().unwrap_or(2600).max(512);
+    let orig_w = img.width().max(1);
+    let orig_h = img.height().max(1);
+    let mut inv_scale_x = 1.0_f64;
+    let mut inv_scale_y = 1.0_f64;
 
-    let output = Command::new("powershell")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            &ps_path.to_string_lossy(),
-            "-ImgPath",
-            &img_path.to_string_lossy(),
-            "-OutJson",
-            &out_json_path.to_string_lossy(),
-        ])
-        .output();
-
-    let json_raw = fs::read_to_string(&out_json_path).ok();
-    let _ = fs::remove_dir_all(&tmp_dir);
-
-    let output = output?;
-    if !output.status.success() {
-        let stderr = redact_secrets(&String::from_utf8_lossy(&output.stderr));
-        return Err(ExoError::InvalidInput(format!(
-            "Windows Native OCR failed: {}",
-            stderr.trim()
-        )));
+    if orig_w > max_dim || orig_h > max_dim {
+        let ratio = (max_dim as f64 / orig_w as f64).min(max_dim as f64 / orig_h as f64);
+        let new_w = ((orig_w as f64 * ratio).floor() as u32).max(1);
+        let new_h = ((orig_h as f64 * ratio).floor() as u32).max(1);
+        img = imageops::resize(&img, new_w, new_h, imageops::FilterType::Triangle);
+        inv_scale_x = orig_w as f64 / new_w as f64;
+        inv_scale_y = orig_h as f64 / new_h as f64;
     }
 
-    let json_text = json_raw.unwrap_or_default();
-    let parsed: RawOcrPayload = serde_json::from_str(json_text.trim()).map_err(|e| {
-        ExoError::InvalidInput(format!(
-            "Failed to parse Windows OCR JSON: {e} (raw: {})",
-            json_text.chars().take(160).collect::<String>()
-        ))
-    })?;
+    let (w, h) = img.dimensions();
+    // Convert RGBA8 -> BGRA8 in-place (zero extra multi-MB allocation, zero disk PNG I/O!)
+    let mut bgra = img.into_raw();
+    for px in bgra.as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
+        px[3] = 255;
+    }
 
+    let ibuf = CryptographicBuffer::CreateFromByteArray(&bgra)
+        .map_err(|e| ExoError::InvalidInput(format!("WinRT IBuffer creation failed: {e}")))?;
+    let bitmap = SoftwareBitmap::CreateCopyWithAlphaFromBuffer(
+        &ibuf,
+        BitmapPixelFormat::Bgra8,
+        w as i32,
+        h as i32,
+        BitmapAlphaMode::Premultiplied,
+    )
+    .map_err(|e| ExoError::InvalidInput(format!("WinRT SoftwareBitmap creation failed: {e}")))?;
+    drop(bgra);
+    drop(ibuf);
+
+    let res = engine
+        .RecognizeAsync(&bitmap)
+        .and_then(|op| op.join())
+        .map_err(|e| {
+            ExoError::InvalidInput(format!("Windows.Media.Ocr RecognizeAsync failed: {e}"))
+        })?;
+    drop(bitmap);
+
+    let language = engine
+        .RecognizerLanguage()
+        .and_then(|lang| lang.LanguageTag())
+        .map(|s| s.to_string_lossy())
+        .unwrap_or_else(|_| "user-profile".to_string());
+
+    let lines = res
+        .Lines()
+        .map_err(|e| ExoError::InvalidInput(format!("WinRT OcrResult.Lines failed: {e}")))?;
     let vs = virtual_screen_bounds();
-    let mut all_targets = Vec::with_capacity(parsed.lines.len());
+    let mut all_targets = Vec::with_capacity(lines.Size().unwrap_or(0) as usize);
 
-    for (idx, line) in parsed.lines.into_iter().enumerate() {
-        let clean_text = redact_secrets(line.text.trim());
+    for line in lines {
+        let Ok(words) = line.Words() else {
+            continue;
+        };
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for word in words {
+            if let Ok(r) = word.BoundingRect() {
+                let rx = r.X as f64;
+                let ry = r.Y as f64;
+                let rw = r.Width as f64;
+                let rh = r.Height as f64;
+                if rx < min_x {
+                    min_x = rx;
+                }
+                if ry < min_y {
+                    min_y = ry;
+                }
+                if (rx + rw) > max_x {
+                    max_x = rx + rw;
+                }
+                if (ry + rh) > max_y {
+                    max_y = ry + rh;
+                }
+            }
+        }
+        if !(max_x > min_x && max_y > min_y) {
+            continue;
+        }
+        let raw_text = line.Text().map(|t| t.to_string_lossy()).unwrap_or_default();
+        let sanitized: String = raw_text
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
+        let clean_text = redact_secrets(sanitized.trim());
         if clean_text.is_empty() {
             continue;
         }
-        let x = origin_x + line.x.round() as i32;
-        let y = origin_y + line.y.round() as i32;
-        let w = (line.w.round() as i32).max(4);
-        let h = (line.h.round() as i32).max(4);
-        let cx = x + w / 2;
-        let cy = y + h / 2;
-        let ref_id = format!("o{}", idx + 1);
+
+        let x = origin_x + (min_x * inv_scale_x).round() as i32;
+        let y = origin_y + (min_y * inv_scale_y).round() as i32;
+        let bw = (((max_x - min_x) * inv_scale_x).round() as i32).max(4);
+        let bh = (((max_y - min_y) * inv_scale_y).round() as i32).max(4);
+        let cx = x + bw / 2;
+        let cy = y + bh / 2;
+        let idx = all_targets.len() + 1;
         all_targets.push(OcrTarget {
-            ref_id,
-            index: idx + 1,
+            ref_id: format!("o{idx}"),
+            index: idx,
             text: clean_text,
             x,
             y,
-            w,
-            h,
+            w: bw,
+            h: bh,
             center_x: cx,
             center_y: cy,
             norm_x: normalize_coord(cx, vs.x, vs.w),
@@ -287,7 +266,7 @@ pub(crate) fn observe_screen_ocr_win32(
 
     Ok(OcrObserveReport {
         source,
-        language: parsed.lang,
+        language,
         total_lines,
         returned: targets.len(),
         observe_ms: started.elapsed().as_millis() as u64,

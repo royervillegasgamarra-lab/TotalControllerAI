@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# TotalControllerAI v3.0 — 1-Command Installer & MCP Auto-Configurator (Linux x64)
+# TotalControllerAI v3.1 — 1-Command Installer & MCP Auto-Configurator (Linux x64)
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/royervillegasgamarra-lab/TotalControllerAI/main/scripts/install.sh | bash
 #   bash scripts/install.sh [--dry-run] [--build-from-source] [--skip-clients]
@@ -24,7 +24,7 @@ for arg in "$@"; do
   esac
 done
 
-echo "=== TotalControllerAI v3.0 Linux Setup ==="
+echo "=== TotalControllerAI v3.1 Linux Setup ==="
 echo "Data Root: $INSTALL_ROOT | Bin: $BIN_PATH | DryRun: $DRY_RUN"
 
 SCRIPT_DIR=""

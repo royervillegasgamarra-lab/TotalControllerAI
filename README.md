@@ -1,12 +1,12 @@
-# TotalControllerAI v3.0
+# TotalControllerAI v3.1
 
-> **I built TotalControllerAI because I wanted every AI coding agent I use — Claude Code, Codex, Antigravity, Cursor, Gemini CLI, or even Web AIs — to have a single ultra-light native Rust System-2 engine (`~7 MB` RAM, `≤ 25 MB` O(1) disk, `0.25 ms` warm code localization, Windows + Linux) with real AST verification, desktop control, browser CDP, live Blender 3D sculpting, self-evolution, and a 60 FPS 3D holographic neural orb.**
+> **I built TotalControllerAI because I wanted every AI coding agent I use — Claude Code, Codex, Antigravity, Cursor, Gemini CLI, or even Web AIs — to have a single ultra-light native Rust System-2 engine (`~7.7 MB` RAM, `≤ 25 MB` O(1) disk, `0.30–0.49 ms` warm code localization, `145 ms` in-process WinRT OCR, `51–63 ms` fast JPEG vision, Windows + Linux) with real AST verification, live multi-angle desktop & Blender inspection, browser CDP, self-evolution, and an auto-hiding 3D holographic neural orb with kinetic energy-wave hands.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-2024%20Edition%20%7C%20Zero--Tokio-orange.svg)](rust-exoskeleton/Cargo.toml)
 [![Platforms](https://img.shields.io/badge/OS-Windows%2010%2F11%20%2B%20Linux-blueviolet.svg)](.github/workflows/ci-release.yml)
 [![MCP](https://img.shields.io/badge/MCP-2025--06--18%20%7C%20stdio%20%2B%20HTTP-green.svg)](docs/INSTALL.md)
-[![RAM](https://img.shields.io/badge/Active%20RAM-~7.1%20MB%20RSS-brightgreen.svg)](BENCHMARKS.md)
+[![RAM](https://img.shields.io/badge/Active%20RAM-~7.7%20MB%20RSS-brightgreen.svg)](BENCHMARKS.md)
 
 ---
 
@@ -18,7 +18,7 @@ When I used LLM coding agents on an 8 GB RAM laptop, I kept running into the sam
 - Heavy Node/Python/Electron MCP servers ate hundreds of megabytes of RAM just sitting idle, and long sessions bloated logs and checkpoints endlessly on disk.
 - Automating the browser hijacked my mouse, desktop automation was blind to canvas/Electron apps, and 3D work in Blender had no visual or geometric verification loop.
 
-So I built **TotalControllerAI v3.0** as a single compiled native Rust binary (`~5.4 MB`, Rust Edition 2024, Zero-Tokio, ThinLTO) that plugs straight into **any host AI** over MCP. Your AI keeps 100% of the reasoning — TotalControllerAI gives it deterministic System-2 eyes, hands, memory, and verification.
+So I built **TotalControllerAI v3.1** as a single compiled native Rust binary (`~5.57 MB`, Rust Edition 2024, Zero-Tokio, ThinLTO) that plugs straight into **any host AI** over MCP. Your AI keeps 100% of the reasoning — TotalControllerAI gives it deterministic System-2 eyes, hands, memory, and verification.
 
 ---
 
@@ -27,7 +27,7 @@ So I built **TotalControllerAI v3.0** as a single compiled native Rust binary (`
 Just paste this single prompt into **Claude Code, Codex CLI, Antigravity, Cursor, or Gemini CLI**:
 
 ```text
-Install TotalControllerAI v3.0 following https://raw.githubusercontent.com/royervillegasgamarra-lab/TotalControllerAI/main/llms-install.md
+Install TotalControllerAI v3.1 following https://raw.githubusercontent.com/royervillegasgamarra-lab/TotalControllerAI/main/llms-install.md
 ```
 
 ### 1-Click IDE Deep Links & Direct CLI Commands
@@ -132,41 +132,42 @@ After installing on Windows, press **`Ctrl + Alt + W`** (or run `tca-web` / `Sta
 
 ---
 
-## What's Inside v3.0 (18 Unified `tca_*` Tools)
+## What's Inside v3.1 (18 Unified `tca_*` Tools)
 
 | Pillar | Tools | What It Does |
 |---|---|---|
-| **1. Zero-Clone Code Graph & Native Search** | `tca_code_localize`, `tca_code_map`, `tca_code_impact`, `tca_code_search`, `tca_code_lsp`, `tca_code_cbm_query` | Parallel `std::thread::scope` AST parsing (`oxc_parser` for JS/TS, Python, and full-span Rust parser with cross-crate `super::`/`self::` graph); warm `Arc<ImportGraph>` RAM LRU hits in **`0.25 ms`**; built-in pure-Rust `ignore::WalkBuilder` search fallback when `rg` isn't installed; on-demand external LSP. |
+| **1. Zero-Clone Code Graph & Native Search** | `tca_code_localize`, `tca_code_map`, `tca_code_impact`, `tca_code_search`, `tca_code_lsp`, `tca_code_cbm_query` | Parallel `std::thread::scope` AST parsing (`oxc_parser` for JS/TS, Python, and full-span Rust parser with cross-crate `super::`/`self::` graph); warm `Arc<ImportGraph>` RAM LRU hits in **`0.30–0.49 ms`**; built-in pure-Rust `ignore::WalkBuilder` search fallback when `rg` isn't installed; on-demand external LSP. |
 | **2. Atomic Transactional Editing & Oracles** | `tca_code_edit_tx`, `tca_code_ast_rewrite`, `tca_code_verify`, `tca_batch`, `tca_solve` | Serena-style `symbolName` body replacement across TS/JS, Python & Rust; pre/post syntax validation (JS/TS, Rust, JSON); SHA-256 atomic rollback of modified **and newly created** files; SplitMix64 property falsification (`falsify`), JS/TS & Rust AST mutation testing (`mutate`), micro-benchmarks (`bench`), and MAP-Elites tournament (`tca_solve`). |
-| **3. Trace-Driven Self-Improvement & O(1) Governor** | `tca_solve(mode="self-evolve")`, `tca_orient`, `tca_sys_and_memory`, `tca_checkpoint` | Records every MCP call in an O(1) 2 MB ring buffer (`trajectories.jsonl` → 75% distilled into `tool-stats.json`); zero-LLM `MicroReflector` learns `recovered_by` edges into the BM25 Knowledge Graph and compiles repeated 3–6 step workflows into macros; `self-evolve` evaluates patches under a **Frozen Evaluator SHA-256 guard** (`ConstitutionalBlocked` on tampering); auto-prunes checkpoints (`≤ 25` / `≤ 15 MB`), captures (`≤ 10` / 24h), and graph memory (`≤ 256` nodes / `≤ 512` edges). |
-| **4. 3D Holographic Neural Orb v3.1 (60/30 FPS)** | Automatic on MCP + `tca orb-preview` | Pure-Rust 32-bit per-pixel alpha (`UpdateLayeredWindow` on Windows; Wayland/X11 dynamic backend + headless no-op on Linux) rendering a 144×144 precomputed 3D golden neural-filament sphere with intersecting gyroscope rings, directional glide thrust streaks, live 2 px RAM-pressure ring, synthesized holographic audio cues, and **8 semantic states** (`Idle`, `Thinking`, `CodeAst`, `DesktopAct`, `BrowserCdp`, `Sculpt3D`, `SelfEvolve`, `Alert`) at **`356 µs/frame` (`2,809 FPS` capacity)**. Disable anytime with `TOTALCONTROLLER_ORB=0` / `TOTALCONTROLLER_SOUND=0`. |
-| **5. Cross-Platform Desktop & Browser CDP** | `tca_screen_observe`, `tca_screen_act`, `tca_browser` | Unified `PlatformBackend` (Windows UIA + `Windows.Media.Ocr` + DXGI capture + `SendInput`; Linux AT-SPI2 D-Bus + `xcap` + `tesseract` + `ydotool`/`xdotool`); deterministic `click-text` / `click-ref` (`#e1`, `#o1`) + 25-step sequences protected by **`Esc×2` + human mouse-opposition (`> 45 px`) instant Kill-Switch**; zero-cursor-hijack CDP browser automation with auto-launch retry (`tca_browser`). |
-| **6. Live Blender 3D Studio** | `tca_3d_studio` | 4-stage organic sculpting DSL (`metaball`, `skin_skeleton`, `curve_loft`, `voxel_union`, `sculpt_brush`, `lattice_deform`, `pbr_material`), `< 150 ms` live Blender socket mode, quantitative **Silhouette IoU** + 3×2 Red/Green contact sheets, and byte-exact `.blend` rollback. |
+| **3. Trace-Driven Self-Improvement & O(1) Governor** | `tca_solve(mode="self-evolve")`, `tca_orient`, `tca_sys_and_memory`, `tca_checkpoint` | Records every MCP call in an O(1) 2 MB ring buffer (`trajectories.jsonl` → 75% distilled into `tool-stats.json`); zero-LLM `MicroReflector` learns `recovered_by` edges into the BM25 Knowledge Graph and compiles repeated 3–6 step workflows into macros; `self-evolve` evaluates patches under a **Frozen Evaluator SHA-256 guard** (`ConstitutionalBlocked` on tampering); auto-prunes checkpoints (`≤ 25` / `≤ 15 MB`), captures (`≤ 10` `.png`/`.jpg` / 24h), and graph memory (`≤ 256` nodes / `≤ 512` edges). |
+| **4. Auto-Hiding 3D Neural Orb v3.2 + Kinetic Wave-Hands** | Automatic on MCP + `tca orb-preview` | Pure-Rust 32-bit per-pixel alpha (`UpdateLayeredWindow` on Windows; Wayland/X11 dynamic backend + headless no-op on Linux) rendering a clean floating 144×144 3D golden neural-filament sphere (outer RAM ring removed). **Stays completely hidden (`SW_HIDE`, `0.000%` CPU)** when idle and smoothly manifests only while working — stretching luminous braided energy-wave "hands" in sync with code edits, clicks, drags, and 3D sculpts at **`280–307 µs/frame` (`> 3,250 FPS` capacity)**. Disable anytime with `TOTALCONTROLLER_ORB=0` / `TOTALCONTROLLER_SOUND=0`. |
+| **5. Live Fluid Desktop Vision, WinRT OCR & Browser CDP** | `tca_screen_observe`, `tca_screen_act`, `tca_browser` + `fast-vision-loop.mjs` | Pure in-process Rust **`Windows.Media.Ocr`** (**`145 ms`**, zero PowerShell, zero temp files — **5× faster** than v3.0); fast 768px Q78 JPEG capture (`format="jpeg"`, **`51–63 ms`**, ~41 KB); **1-turn multi-angle viewport orbit macro `sweep-capture`** (4 live angles stitched into a 2×2 JPEG sheet with middle-mouse drag support); sliding 1-frame live vision worker (`integrations/fast-vision-loop.mjs`); zero-cursor-hijack CDP browser control (`scripts/start-cdp-brave.ps1` + `tca_browser`); protected by **`Esc×2` + human mouse-opposition (`> 45 px`) instant Kill-Switch**. |
+| **6. Live Blender 3D Studio & 2×2 Orbit Sheet** | `tca_3d_studio` + `tca_live_bridge.py` v3.1 | 4-stage organic sculpting DSL (`metaball`, `skin_skeleton`, `curve_loft`, `voxel_union`, `sculpt_brush`, `lattice_deform`, `pbr_material`), `< 400 ms` live Blender socket mode with built-in **`tca_live_orbit_sheet`** (4-angle 2×2 studio Workbench sheet + floating-island & manifold `MeshOracle` returned inline directly from open Blender), quantitative **Silhouette IoU**, and byte-exact `.blend` rollback. |
 
-### Quick CLI Commands
+### Quick CLI & Live Vision Commands
 ```powershell
-tca status                    # Fast engine & tool discovery check
-tca orient                    # Full workspace, git, RAM, hubs & recovery hints snapshot
-tca orb-preview --secs 10     # Preview the live 60 FPS 3D Neural Orb across all 8 states
-tca-web                       # Start Web AI MCP Bridge + HTTPS tunnel & copy URL
+tca status                                             # Fast engine & tool discovery check
+tca orient                                             # Full workspace, git, RAM, hubs & recovery hints snapshot
+tca orb-preview --secs 10                              # Preview the live 60 FPS 3D Neural Orb & kinetic wave-hands
+.\scripts\start-cdp-brave.ps1                          # Launch Brave/Edge/Chrome with CDP on :9222 for 15-40ms DOM control
+node integrations/fast-vision-loop.mjs --dry-run       # Sliding 1-frame fast JPEG live vision worker (Gemini Flash / Ollama)
+tca-web                                                # Start Web AI MCP Bridge + HTTPS tunnel & copy URL
 ```
 
 ---
 
-## Real Measured Performance (v3.0 vs v2.0)
+## Real Measured Performance (v3.1 vs v3.0 vs v2.0)
 
-Measured head-to-head on a Windows 11 x64 laptop (8 GB RAM) — full details in [BENCHMARKS.md](BENCHMARKS.md):
+Measured on a Windows 11 x64 laptop (8 GB RAM) — full details in [BENCHMARKS.md](BENCHMARKS.md):
 
-| Metric | v2.0.0 | **v3.0.0** | Improvement |
-|---|---:|---:|---|
-| Active daemon RAM (`engineRssMb`) | `24.84 MB` | **`7.07 MB`** | **3.5× less RAM** |
-| `tca_code_localize` (RAM warm p50) | `3.36 ms` | **`0.25 ms`** | **13.4× faster** |
-| `tca_code_impact` (`repomap` p50) | `2.76 ms` | **`0.24 ms`** | **11.5× faster** |
-| `tca_screen_observe` (`windows` p50) | `34.39 ms` | **`1.01 ms`** | **34.0× faster** |
-| `tca_code_search` (without `rg`) | Failed | **PASS (`10.55 ms`, Rust native)** | Zero external deps |
-| Persistent disk footprint (O(1) bounded) | Unbounded | **`8.34 MB`** (`≤ 25 MB` cap) | Flat over 100k+ calls |
-| Neural Orb render time | GDI 1-bit jagged | **`356 µs/frame`** (32-bit 3D alpha) | **60 FPS active / 30 FPS idle** |
-| Test & audit suites | 31 unit / 9 outcome | **`42/42` unit · `10/10` outcome (`P1–P8 + 3D`) · `0` leaks** | 100% reproducible |
+| Metric | v2.0.0 | v3.0.0 | **v3.1.0** | Improvement |
+|---|---:|---:|---:|---|
+| Active daemon RAM (`engineRssMb`) | `24.84 MB` | `7.07 MB` | **`7.41–7.72 MB`** | **3.2–3.5× less RAM** (`≤ 15 MB` cap) |
+| Windows Native OCR (`tca_screen_observe(ocr)`) | `~735 ms` (PS1) | `~571–735 ms` | **`145–150 ms`** (in-process WinRT Rust) | **5.0× faster** (zero PowerShell / zero disk I/O) |
+| Screen Capture (`format="jpeg"`, 768px) | PNG `~98 ms` / ~250 KB | PNG `~81 ms` / ~250 KB | **`51–63 ms` / ~41 KB** | **~6× smaller wire payload + 1.6× faster** |
+| `tca_code_localize` (RAM warm p50) | `3.36 ms` | `0.25 ms` | **`0.37–0.49 ms`** (`0.30 ms` min) | **7–11× faster** (`Arc<ImportGraph>`) |
+| `tca_screen_observe` (`windows` p50) | `34.39 ms` | `1.01 ms` | **`2.27–3.39 ms`** | **10–34× faster** (`MsgWaitForMultipleObjects`) |
+| Neural Orb render time & idle CPU | GDI 1-bit jagged | `356 µs/frame` (always visible) | **`280–307 µs/frame`** (**auto-hide `0%` CPU idle**) | **3,255–3,569 FPS cap** + kinetic wave-hands |
+| Test & audit suites | 31 unit / 9 outcome | 42 unit / 10 outcome | **`43/43` unit · `10/10` outcome (`P1–P8 + 3D`) · `0` leaks** | 100% reproducible |
 
 ---
 

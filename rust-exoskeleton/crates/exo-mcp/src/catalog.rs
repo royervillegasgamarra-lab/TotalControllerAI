@@ -341,7 +341,8 @@ pub fn build_tool_catalog() -> Vec<ToolSpec> {
                     "roi": { "type": "string", "description": "Optional ROI crop 'x,y,w,h' for capture." },
                     "annotateSom": { "type": "boolean", "default": false, "description": "Overlay #1..#N Set-of-Mark bounding boxes from last UIA snapshot." },
                     "prevHash": { "type": "string", "description": "Previous 16-char dHash hex to check perceptual change and skip redundant image bytes." },
-                    "inlineImage": { "type": "boolean", "default": true, "description": "Embed resized PNG as native MCP image block so cloud/web LLMs see the screen directly." },
+                    "inlineImage": { "type": "boolean", "default": true, "description": "Embed resized PNG/JPEG as native MCP image block so cloud/web LLMs see the screen directly." },
+                    "format": { "type": "string", "enum": ["png", "jpeg"], "default": "png", "description": "Capture encoding: 'jpeg' uses fast 768px Q78 encoding (~15-25ms, ~35KB) for Freefall-fluid live vision loops." },
                     "maxWidth": { "type": "integer", "minimum": 320, "maximum": 1920, "default": 1024 }
                 }
             }),
@@ -359,7 +360,7 @@ pub fn build_tool_catalog() -> Vec<ToolSpec> {
                 "required": ["action"],
                 "properties": {
                     "mode": { "type": "string", "enum": ["dry-run", "background", "drive", "guide"], "default": "dry-run" },
-                    "action": { "type": "string", "enum": ["uia-pattern", "click-text", "wait-text", "click-ref", "highlight", "focus", "open", "click", "double-click", "scroll", "drag", "type", "hotkey", "wait", "wait-change", "sequence"] },
+                    "action": { "type": "string", "enum": ["uia-pattern", "click-text", "wait-text", "click-ref", "highlight", "focus", "open", "click", "double-click", "scroll", "drag", "type", "hotkey", "wait", "wait-change", "sequence", "sweep-capture"] },
                     "steps": {
                         "type": "array",
                         "maxItems": 25,
@@ -385,7 +386,12 @@ pub fn build_tool_catalog() -> Vec<ToolSpec> {
                     "waitMs": { "type": "integer", "description": "Duration for wait/wait-change (max 10000 ms)." },
                     "settleMs": { "type": "integer", "default": 120, "description": "Visual stability window for wait-change." },
                     "normalized": { "type": "boolean", "default": false, "description": "If true, coordinates are UI-TARS 0..1000 normalized." },
-                    "button": { "type": "string", "enum": ["left", "right"], "default": "left" },
+                    "button": { "type": "string", "enum": ["left", "right", "middle"], "default": "left" },
+                    "sweepDx": { "type": "integer", "default": 160, "description": "Horizontal drag delta per angle for action='sweep-capture' (e.g. MMB viewport orbit)." },
+                    "sweepDy": { "type": "integer", "default": 0, "description": "Vertical drag delta per angle for action='sweep-capture'." },
+                    "views": { "type": "integer", "minimum": 2, "maximum": 4, "default": 4, "description": "Number of viewport angles captured into the 2x2 JPEG sheet for action='sweep-capture'." },
+                    "maxWidth": { "type": "integer", "minimum": 512, "maximum": 1024, "default": 768, "description": "Total width of the 2x2 stitched JPEG contact sheet for action='sweep-capture'." },
+                    "format": { "type": "string", "enum": ["png", "jpeg"], "default": "png", "description": "Image format when observeAfter='capture' ('jpeg' for fast 768px Q78)." },
                     "keys": { "type": "string", "description": "Hotkey combo (e.g. 'ctrl+shift+p')." },
                     "intentDigest": { "type": "string", "description": "Optional SHA-256 intentDigest from prior dry-run." },
                     "measureResponse": { "type": "boolean", "default": false },

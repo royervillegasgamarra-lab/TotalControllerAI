@@ -9,6 +9,7 @@ chrono.workspace = true
 exo-core = { path = "../exo-core" }
 serde.workspace = true
 serde_json.workspace = true
+image.workspace = true
 xcap.workspace = true
 
 [target.'cfg(windows)'.dependencies]

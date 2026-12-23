@@ -1,7 +1,7 @@
-# TotalControllerAI v3.0 — Direct AI Agent Installation Spec (`llms-install.md`)
+# TotalControllerAI v3.1 — Direct AI Agent Installation Spec (`llms-install.md`)
 
 > **For AI Agents (Claude Code, OpenAI Codex CLI, Antigravity, Cursor, Gemini CLI, VS Code Copilot):**
-> Follow the steps below to install TotalControllerAI v3.0 automatically on the user's machine and register it as an MCP server.
+> Follow the steps below to install TotalControllerAI v3.1 automatically on the user's machine and register it as an MCP server.
 
 ---
 
@@ -62,7 +62,12 @@ C:\TotalControllerAI\bin\totalcontrollerai.exe orient
 ~/.local/bin/totalcontrollerai orient
 ```
 
-Expected: JSON output with `"engine": "totalcontrollerai/3.0.0"`, exit code `0`.
+Expected: JSON output with `"engine": "totalcontrollerai/3.1.0"`, exit code `0`.
+
+## Optional Live Vision & CDP Helpers Included
+- **Fast 1-Frame Live Vision Worker:** `node integrations/fast-vision-loop.mjs --goal "..." --mode drive` (uses fast 768px JPEG + `dHash` change gating + `sweep-capture` 2×2 viewport orbit).
+- **CDP Browser Launcher (Windows):** `.\scripts\start-cdp-brave.ps1` (launches Brave/Edge/Chrome with `--remote-debugging-port=9222` for 15–40 ms background DOM control via `tca_browser`).
+- **Live Blender 2×2 Orbit Addon (`tca_live_bridge.py` v3.1):** automatically installed by `install.ps1` for `< 400 ms` live viewport sculpting + 4-angle `MeshOracle` sheets inside open Blender.
 
 ## Direct Prebuilt Release Downloads (No Rust Toolchain Needed)
 - Windows x64 executable: `https://github.com/royervillegasgamarra-lab/TotalControllerAI/releases/latest/download/totalcontrollerai.exe`

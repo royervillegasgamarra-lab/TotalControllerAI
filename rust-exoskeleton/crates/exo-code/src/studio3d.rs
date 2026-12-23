@@ -1141,6 +1141,8 @@ fn try_live_blender_socket(
     script: &str,
     out_blend: Option<&str>,
     stage: &str,
+    render_views: bool,
+    view_size: u32,
     started: Instant,
 ) -> Option<Studio3dReport> {
     let port: u16 = std::env::var("TCA_BLENDER_PORT")
@@ -1149,12 +1151,14 @@ fn try_live_blender_socket(
         .unwrap_or(9876);
     let addr: SocketAddr = ([127, 0, 0, 1], port).into();
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(450)).ok()?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(25)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
     let payload = serde_json::json!({
         "script": script,
         "outBlend": out_blend,
+        "orbitSheet": render_views,
+        "viewSize": view_size.clamp(256, 512),
     });
     let wire = format!("{}\n", serde_json::to_string(&payload).ok()?);
     stream.write_all(wire.as_bytes()).ok()?;
@@ -1177,6 +1181,20 @@ fn try_live_blender_socket(
         .get("error")
         .and_then(Value::as_str)
         .map(ToString::to_string);
+    let inline_png_base64 = parsed
+        .get("inlinePngBase64")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let contact_sheet_bytes = parsed
+        .get("contactSheetBytes")
+        .and_then(Value::as_u64)
+        .map(|v| v as usize);
+    let layout = parsed
+        .get("layout")
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
+        .unwrap_or_else(|| "live-viewport".to_string());
 
     let critique_checklist = build_critique_checklist(stage, mesh_oracle.as_ref(), None);
     Some(Studio3dReport {
@@ -1189,15 +1207,15 @@ fn try_live_blender_socket(
         blend_path: out_blend.map(ToString::to_string),
         export_path: None,
         contact_sheet_path: None,
-        contact_sheet_bytes: None,
-        contact_sheet_layout: Some("live-viewport".to_string()),
+        contact_sheet_bytes,
+        contact_sheet_layout: Some(layout),
         mesh_oracle,
         silhouette_oracle: None,
         dsl_guide: None,
         critique_checklist,
         rollback_preserved: false,
         error,
-        inline_png_base64: None,
+        inline_png_base64,
     })
 }
 
@@ -1255,6 +1273,8 @@ pub fn run_studio_3d(workspace: &Workspace, opts: &Studio3dOptions) -> Result<St
             opts.script.as_deref().unwrap_or(""),
             out_blend_str.as_deref(),
             &opts.stage,
+            opts.render_views,
+            opts.view_size,
             started,
         ) {
             return Ok(live_report);

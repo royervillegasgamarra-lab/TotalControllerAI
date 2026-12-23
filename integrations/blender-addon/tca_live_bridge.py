@@ -1,13 +1,14 @@
 bl_info = {
     "name": "TotalControllerAI Live 3D Socket Bridge",
     "author": "TotalControllerAI",
-    "version": (2, 0, 0),
+    "version": (3, 1, 0),
     "blender": (4, 0, 0),
     "location": "View3D > Sidebar > TotalControllerAI",
-    "description": "Local 127.0.0.1:9876 socket bridge for <150ms live Marble-Block sculpting & Mesh Oracle inside open Blender.",
+    "description": "Local 127.0.0.1:9876 socket bridge for <400ms live Marble-Block sculpting, Mesh Oracle defect scan, and 2x2 multi-angle orbit sheets inside open Blender.",
     "category": "3D View",
 }
 
+import base64
 import bpy
 import bmesh
 import json
@@ -15,8 +16,10 @@ import math
 import os
 import queue
 import socket
+import tempfile
 import threading
 import traceback
+import numpy as np
 from mathutils import Vector
 
 TCA_PORT = int(os.environ.get("TCA_BLENDER_PORT", "9876"))
@@ -234,49 +237,276 @@ def tca_smooth_bevel(obj, subdiv=2, bevel_width=0.015, segments=3):
     return tca_auto_fix_mesh(obj, merge_dist=0.0)
 
 
+def _count_bmesh_islands(bm):
+    if len(bm.verts) == 0:
+        return 0
+    visited = set()
+    islands = 0
+    for v in bm.verts:
+        if v.index in visited:
+            continue
+        islands += 1
+        stack = [v]
+        visited.add(v.index)
+        while stack:
+            cur = stack.pop()
+            for e in cur.link_edges:
+                other = e.other_vert(cur)
+                if other.index not in visited:
+                    visited.add(other.index)
+                    stack.append(other)
+    return islands
+
+
+def _scene_mesh_bounds():
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    mesh_objs = [o for o in bpy.context.scene.objects if o.type == "MESH" and not o.name.startswith("__TCA_")]
+    min_v = Vector((1e9, 1e9, 1e9))
+    max_v = Vector((-1e9, -1e9, -1e9))
+    has_verts = False
+    for obj in mesh_objs:
+        ev = obj.evaluated_get(depsgraph)
+        me = ev.to_mesh()
+        mw = obj.matrix_world
+        for v in me.vertices:
+            wv = mw @ v.co
+            has_verts = True
+            for k in range(3):
+                if wv[k] < min_v[k]:
+                    min_v[k] = wv[k]
+                if wv[k] > max_v[k]:
+                    max_v[k] = wv[k]
+        ev.to_mesh_clear()
+    if not has_verts:
+        return Vector((0.0, 0.0, 0.0)), 1.5
+    center = (min_v + max_v) * 0.5
+    radius = max(0.25, (max_v - min_v).length * 0.5)
+    return center, radius
+
+
+def _point_camera_at(cam_obj, target):
+    direction = target - cam_obj.location
+    cam_obj.rotation_euler = direction.to_track_quat("-Z", "Y").to_euler()
+
+
+def _frame_live_viewport(center, radius):
+    """Smoothly frames the active 3D viewport on the model so the user watches live sculpting."""
+    try:
+        for area in bpy.context.screen.areas:
+            if area.type == "VIEW_3D":
+                for space in area.spaces:
+                    if space.type == "VIEW_3D" and space.region_3d:
+                        space.region_3d.view_location = center
+                        space.region_3d.view_distance = max(1.0, radius * 2.8)
+                        area.tag_redraw()
+                        return
+    except Exception:
+        pass
+
+
+def tca_live_orbit_sheet(out_path=None, size=384):
+    """Renders a fast 2x2 multi-angle studio orbit sheet (Front | Side / 3/4 Hero | Top)
+    directly inside the running Blender process via BLENDER_WORKBENCH (<400 ms) and returns
+    {base64, bytes, layout} without mutating the user's scene permanently."""
+    scene = bpy.context.scene
+    render = scene.render
+    tile = max(256, min(512, int(size)))
+    center, radius = _scene_mesh_bounds()
+    _frame_live_viewport(center, radius)
+
+    saved = {
+        "engine": render.engine,
+        "camera": scene.camera,
+        "rx": render.resolution_x,
+        "ry": render.resolution_y,
+        "pct": render.resolution_percentage,
+        "fmt": render.image_settings.file_format,
+        "cm": render.image_settings.color_mode,
+        "filepath": render.filepath,
+        "film_transparent": render.film_transparent,
+    }
+
+    cam_data = bpy.data.cameras.new("__TCA_LIVE_CAM_DATA")
+    cam_obj = bpy.data.objects.new("__TCA_LIVE_CAM", cam_data)
+    scene.collection.objects.link(cam_obj)
+
+    tmp_dir = tempfile.mkdtemp(prefix="tca_live_orbit_")
+    views = [
+        ("front", Vector((0.0, -radius * 3.1, 0.0)), "ORTHO"),
+        ("side", Vector((radius * 3.1, 0.0, 0.0)), "ORTHO"),
+        ("hero", Vector((radius * 2.2, -radius * 2.4, radius * 1.35)), "PERSP"),
+        ("top", Vector((0.0, -0.001, radius * 3.2)), "ORTHO"),
+    ]
+    tiles = []
+
+    try:
+        render.engine = "BLENDER_WORKBENCH"
+        if hasattr(scene, "display") and hasattr(scene.display, "shading"):
+            scene.display.shading.light = "STUDIO"
+            scene.display.shading.color_type = "MATERIAL"
+            scene.display.shading.show_cavity = True
+        render.resolution_x = tile
+        render.resolution_y = tile
+        render.resolution_percentage = 100
+        render.image_settings.file_format = "PNG"
+        render.image_settings.color_mode = "RGBA"
+        render.film_transparent = False
+        scene.camera = cam_obj
+
+        for name, offset, cam_type in views:
+            cam_data.type = cam_type
+            cam_data.ortho_scale = radius * 2.45
+            cam_data.lens = 48.0
+            cam_obj.location = center + offset
+            _point_camera_at(cam_obj, center)
+            fpath = os.path.join(tmp_dir, f"{name}.png")
+            render.filepath = fpath
+            bpy.ops.render.render(write_still=True)
+
+            img = bpy.data.images.load(fpath, check_existing=False)
+            arr = np.array(img.pixels[:], dtype=np.float32).reshape((tile, tile, 4))
+            bpy.data.images.remove(img)
+            tiles.append(arr)
+
+        grid = np.zeros((tile * 2, tile * 2, 4), dtype=np.float32)
+        # Blender pixel buffer is bottom-to-top: top row in output is y=[tile:2*tile]
+        grid[tile:tile * 2, 0:tile, :] = tiles[0]          # Top-left: Front
+        grid[tile:tile * 2, tile:tile * 2, :] = tiles[1]   # Top-right: Side
+        grid[0:tile, 0:tile, :] = tiles[2]                 # Bottom-left: 3/4 Hero
+        grid[0:tile, tile:tile * 2, :] = tiles[3]          # Bottom-right: Top
+        # Crisp 2px dark center dividers
+        grid[tile - 1:tile + 1, :, :3] = 0.12
+        grid[:, tile - 1:tile + 1, :3] = 0.12
+        grid[:, :, 3] = 1.0
+
+        sheet_path = out_path or os.path.join(tmp_dir, "live_orbit_sheet.png")
+        out_img = bpy.data.images.new("__TCA_LIVE_SHEET", width=tile * 2, height=tile * 2, alpha=False)
+        out_img.pixels.foreach_set(grid.ravel())
+        out_img.filepath_raw = sheet_path
+        out_img.file_format = "PNG"
+        out_img.save()
+        bpy.data.images.remove(out_img)
+
+        with open(sheet_path, "rb") as f:
+            raw_bytes = f.read()
+        return {
+            "base64": base64.b64encode(raw_bytes).decode("ascii"),
+            "bytes": len(raw_bytes),
+            "layout": "2x2-live-orbit [Front | Side / Hero | Top]",
+        }
+    finally:
+        render.engine = saved["engine"]
+        scene.camera = saved["camera"]
+        render.resolution_x = saved["rx"]
+        render.resolution_y = saved["ry"]
+        render.resolution_percentage = saved["pct"]
+        render.image_settings.file_format = saved["fmt"]
+        render.image_settings.color_mode = saved["cm"]
+        render.filepath = saved["filepath"]
+        render.film_transparent = saved["film_transparent"]
+        try:
+            bpy.data.objects.remove(cam_obj, do_unlink=True)
+            bpy.data.cameras.remove(cam_data, do_unlink=True)
+        except Exception:
+            pass
+        for fname in os.listdir(tmp_dir):
+            try:
+                os.remove(os.path.join(tmp_dir, fname))
+            except OSError:
+                pass
+        try:
+            os.rmdir(tmp_dir)
+        except OSError:
+            pass
+
+
 def _mesh_oracle_summary():
     depsgraph = bpy.context.evaluated_depsgraph_get()
     mesh_objs = [o for o in bpy.context.scene.objects if o.type == "MESH" and not o.name.startswith("__TCA_")]
-    total_verts, total_faces, total_tris, total_non_man, total_zero, inverted = 0, 0, 0, 0, 0, 0
+    total_verts, total_faces, total_tris, total_islands, total_non_man, total_zero, inverted = 0, 0, 0, 0, 0, 0, 0
     min_v = Vector((1e9, 1e9, 1e9))
     max_v = Vector((-1e9, -1e9, -1e9))
     objs = []
+    bboxes = []
+    defects = []
     for obj in mesh_objs:
         ev = obj.evaluated_get(depsgraph)
         me = ev.to_mesh()
         bm = bmesh.new()
         bm.from_mesh(me)
+        bm.verts.index_update()
         vn, fn = len(bm.verts), len(bm.faces)
         tn = sum(max(1, len(f.verts) - 2) for f in bm.faces)
+        isl = _count_bmesh_islands(bm)
         nm = sum(1 for e in bm.edges if not e.is_manifold)
         za = sum(1 for f in bm.faces if f.calc_area() < 1e-8)
         inv = (bm.calc_volume(signed=True) < -1e-6) if (fn >= 4 and nm == 0) else False
         mw = obj.matrix_world
+        o_min = Vector((1e9, 1e9, 1e9))
+        o_max = Vector((-1e9, -1e9, -1e9))
         for v in bm.verts:
             wv = mw @ v.co
             for k in range(3):
                 if wv[k] < min_v[k]: min_v[k] = wv[k]
                 if wv[k] > max_v[k]: max_v[k] = wv[k]
+                if wv[k] < o_min[k]: o_min[k] = wv[k]
+                if wv[k] > o_max[k]: o_max[k] = wv[k]
         bm.free()
         ev.to_mesh_clear()
         total_verts += vn; total_faces += fn; total_tris += tn
-        total_non_man += nm; total_zero += za
-        if inv: inverted += 1
-        objs.append({"name": obj.name, "vertices": vn, "faces": fn, "triangles": tn, "islands": 1, "nonManifoldEdges": nm, "zeroAreaFaces": za, "invertedNormalsHint": inv, "materials": len(obj.data.materials)})
+        total_islands += isl; total_non_man += nm; total_zero += za
+        if inv:
+            inverted += 1
+            defects.append(f"Inverted normals on '{obj.name}' (run tca_auto_fix_mesh)")
+        if nm > 0:
+            defects.append(f"{nm} non-manifold edges on '{obj.name}'")
+        if vn > 0:
+            bboxes.append((obj.name, o_min, o_max))
+        objs.append({
+            "name": obj.name, "vertices": vn, "faces": fn, "triangles": tn,
+            "islands": isl, "nonManifoldEdges": nm, "zeroAreaFaces": za,
+            "invertedNormalsHint": inv, "materials": len(obj.data.materials),
+        })
+
+    # Detect disconnected floating objects whose bounding boxes never touch any sibling
+    floating = 0
+    if len(bboxes) > 1:
+        eps = 0.02
+        for i, (name_a, min_a, max_a) in enumerate(bboxes):
+            touches = False
+            for j, (_, min_b, max_b) in enumerate(bboxes):
+                if i == j:
+                    continue
+                if (max_a.x + eps >= min_b.x and max_b.x + eps >= min_a.x and
+                    max_a.y + eps >= min_b.y and max_b.y + eps >= min_a.y and
+                    max_a.z + eps >= min_b.z and max_b.z + eps >= min_a.z):
+                    touches = True
+                    break
+            if not touches:
+                floating += 1
+                defects.append(f"Floating disconnected object '{name_a}' (fuse with tca_voxel_union)")
+
     size = [round(max_v[k] - min_v[k], 4) for k in range(3)] if total_verts > 0 else [0.0, 0.0, 0.0]
     md = max(size) or 1.0
-    score = max(0.0, min(100.0, 100.0 - 25.0 * inverted - min(25.0, total_non_man * 0.5) - min(15.0, total_zero * 0.5))) if total_faces > 0 else 0.0
+    score = (
+        max(0.0, min(100.0, 100.0 - 25.0 * inverted - 10.0 * floating - min(25.0, total_non_man * 0.5) - min(15.0, total_zero * 0.5)))
+        if total_faces > 0 else 0.0
+    )
     return {
         "meshObjects": len(mesh_objs), "totalVertices": total_verts, "totalFaces": total_faces,
-        "totalTriangles": total_tris, "totalIslands": len(mesh_objs), "disconnectedFloatingObjects": 0,
+        "totalTriangles": total_tris, "totalIslands": total_islands, "disconnectedFloatingObjects": floating,
         "nonManifoldEdges": total_non_man, "zeroAreaFaces": total_zero, "invertedNormalObjects": inverted,
         "boundingBoxSize": size, "aspectRatioWhd": [round(s / md, 3) for s in size],
-        "meshHealthScore": round(score, 2), "defects": [], "objects": objs,
+        "meshHealthScore": round(score, 2), "defects": defects, "objects": objs,
     }
 
 
 def _execute_live_request(payload):
-    res = {"ok": False, "blenderVersion": bpy.app.version_string, "live": True, "error": None, "meshOracle": None}
+    res = {
+        "ok": False, "blenderVersion": bpy.app.version_string, "live": True,
+        "error": None, "meshOracle": None, "inlinePngBase64": None,
+        "contactSheetBytes": None, "layout": "live-viewport",
+    }
     try:
         script = payload.get("script", "")
         if script.strip():
@@ -286,12 +516,17 @@ def _execute_live_request(payload):
                 "tca_auto_fix_mesh": tca_auto_fix_mesh, "tca_metaball_sculpt": tca_metaball_sculpt,
                 "tca_skin_skeleton": tca_skin_skeleton, "tca_curve_loft": tca_curve_loft,
                 "tca_sculpt_brush": tca_sculpt_brush, "tca_voxel_union": tca_voxel_union,
-                "tca_smooth_bevel": tca_smooth_bevel,
+                "tca_smooth_bevel": tca_smooth_bevel, "tca_live_orbit_sheet": tca_live_orbit_sheet,
             }
             exec(compile(script, "<tca_live_sculpt>", "exec"), ns, ns)
         if payload.get("outBlend"):
             bpy.ops.wm.save_as_mainfile(filepath=payload["outBlend"])
         res["meshOracle"] = _mesh_oracle_summary()
+        if payload.get("orbitSheet", False):
+            sheet = tca_live_orbit_sheet(size=int(payload.get("viewSize", 384)))
+            res["inlinePngBase64"] = sheet["base64"]
+            res["contactSheetBytes"] = sheet["bytes"]
+            res["layout"] = sheet["layout"]
         res["ok"] = True
     except Exception as exc:
         res["error"] = f"{type(exc).__name__}: {exc}\n" + "".join(traceback.format_tb(exc.__traceback__)[-4:])

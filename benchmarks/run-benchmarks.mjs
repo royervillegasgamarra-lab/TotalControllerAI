@@ -111,8 +111,10 @@ try {
   rows.push(await measure(client, "tca_solve (ideate)", "tca_solve", { ws: sandbox, mode: "ideate", query: "fn18", goal: "Optimize call chain" }, 3));
   rows.push(await measure(client, "tca_checkpoint (list)", "tca_checkpoint", { action: "list" }, 5));
   rows.push(await measure(client, "tca_screen_observe (windows)", "tca_screen_observe", { op: "windows" }, 3));
-  rows.push(await measure(client, "tca_screen_observe (Windows Native OCR)", "tca_screen_observe", { op: "ocr", limit: 30 }, 1));
-  rows.push(await measure(client, "tca_screen_observe (capture PNG)", "tca_screen_observe", { op: "capture", inlineImage: true, maxWidth: 1024 }, 2));
+  rows.push(await measure(client, "tca_screen_observe (Windows Native OCR)", "tca_screen_observe", { op: "ocr", limit: 30 }, 2));
+  rows.push(await measure(client, "tca_screen_observe (capture PNG 1024px)", "tca_screen_observe", { op: "capture", inlineImage: true, format: "png", maxWidth: 1024 }, 2));
+  rows.push(await measure(client, "tca_screen_observe (capture JPEG 768px)", "tca_screen_observe", { op: "capture", inlineImage: true, format: "jpeg", maxWidth: 768 }, 3));
+  rows.push(await measure(client, "tca_screen_act (sweep-capture dry-run)", "tca_screen_act", { mode: "dry-run", action: "sweep-capture", views: 4, sweepDx: 160 }, 5));
   rows.push(await measure(client, "tca_screen_act (sequence dry-run)", "tca_screen_act", { mode: "dry-run", action: "sequence", steps: [{ action: "click", x: 100, y: 100 }, { action: "highlight", x: 100, y: 100, w: 60, h: 30 }, { action: "hotkey", keys: "ctrl+s" }] }, 5));
   rows.push(await measure(client, "tca_code_lsp (symbols native/LSP)", "tca_code_lsp", { ws: sandbox, op: "symbols", file: "src/core/mod18.ts", preferExternalLsp: false }, 5));
   rows.push(await measure(client, "tca_sys_and_memory (health)", "tca_sys_and_memory", { domain: "health" }, 5));
@@ -123,7 +125,7 @@ try {
   const engineRssMb = measureProcessRssMb(client.proc?.pid);
 
   const out = {
-    engine: "TotalControllerAI v3.0.0",
+    engine: "TotalControllerAI v3.1.0",
     generatedAt: new Date().toISOString(),
     registeredToolsCount: tools.length,
     engineRssMb,

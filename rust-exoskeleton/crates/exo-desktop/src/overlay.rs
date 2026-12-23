@@ -15,6 +15,8 @@ use std::ffi::c_void;
 #[cfg(windows)]
 use std::ptr;
 use std::sync::OnceLock;
+#[cfg(windows)]
+use std::sync::atomic::AtomicIsize;
 use std::sync::atomic::{AtomicI32, AtomicU8, AtomicU64, Ordering};
 #[cfg(any(windows, target_os = "linux"))]
 use std::thread;
@@ -166,7 +168,24 @@ static ORB_STATE: AtomicU8 = AtomicU8::new(0);
 static ORB_TARGET_X: AtomicI32 = AtomicI32::new(-1);
 static ORB_TARGET_Y: AtomicI32 = AtomicI32::new(-1);
 static ORB_HOLD_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+static ORB_WORK_PULSE_MS: AtomicU64 = AtomicU64::new(0);
 static ORB_RAM_PCT: AtomicU8 = AtomicU8::new(50);
+#[cfg(windows)]
+static ORB_HWND: AtomicIsize = AtomicIsize::new(0);
+
+#[cfg(windows)]
+fn wake_orb_window() {
+    let raw = ORB_HWND.load(Ordering::Acquire);
+    if raw != 0 {
+        unsafe {
+            let _ =
+                win32_layered::PostMessageW(raw as *mut c_void, win32_layered::WM_APP_WAKE, 0, 0);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn wake_orb_window() {}
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -193,9 +212,29 @@ pub fn orb_set_ram_pct(used_pct: u8) {
     ORB_RAM_PCT.store(used_pct.min(100), Ordering::Relaxed);
 }
 
-/// Updates the Neural Orb v3.1 semantic state and optional glide target `(x, y)`.
+/// Pulses the Neural Orb v3.2 kinetic energy-wave hands synchronized with active work.
+/// Manifests the orb immediately if currently hidden and extends its hold window.
+pub fn orb_pulse_work(state: OrbState, target_xy: Option<(i32, i32)>) {
+    if state == OrbState::Idle {
+        orb_set_state(OrbState::Idle, target_xy);
+        return;
+    }
+    ORB_WORK_PULSE_MS.store(now_ms(), Ordering::Relaxed);
+    orb_set_state(state, target_xy);
+}
+
+/// Updates the Neural Orb v3.2 semantic state and optional glide target `(x, y)`.
+/// Auto-hides completely (`SW_HIDE`) when `Idle` and no active work hold remains.
 pub fn orb_set_state(state: OrbState, target_xy: Option<(i32, i32)>) {
     if !orb_enabled() {
+        return;
+    }
+    // Never spawn/show the orb window on an initial Idle call before real work starts
+    if state == OrbState::Idle
+        && target_xy.is_none()
+        && ORB_HOLD_UNTIL_MS.load(Ordering::Relaxed) == 0
+    {
+        ORB_STATE.store(OrbState::Idle as u8, Ordering::Relaxed);
         return;
     }
     ensure_assistant_orb_thread();
@@ -211,20 +250,24 @@ pub fn orb_set_state(state: OrbState, target_xy: Option<(i32, i32)>) {
             if prev_state == OrbState::Idle as u8 {
                 orb_play_cue(HoloCue::Think);
             }
-            ORB_HOLD_UNTIL_MS.store(now + 650, Ordering::Relaxed);
+            ORB_WORK_PULSE_MS.store(now, Ordering::Relaxed);
+            ORB_HOLD_UNTIL_MS.store(now + 1_100, Ordering::Relaxed);
         }
         OrbState::DesktopAct => {
             if target_xy.is_some() {
                 orb_play_cue(HoloCue::Act);
             }
-            ORB_HOLD_UNTIL_MS.store(now + 1_500, Ordering::Relaxed);
+            ORB_WORK_PULSE_MS.store(now, Ordering::Relaxed);
+            ORB_HOLD_UNTIL_MS.store(now + 1_650, Ordering::Relaxed);
         }
         OrbState::SelfEvolve => {
             orb_play_cue(HoloCue::Evolve);
-            ORB_HOLD_UNTIL_MS.store(now + 1_600, Ordering::Relaxed);
+            ORB_WORK_PULSE_MS.store(now, Ordering::Relaxed);
+            ORB_HOLD_UNTIL_MS.store(now + 1_800, Ordering::Relaxed);
         }
         OrbState::Alert => {
             orb_play_cue(HoloCue::Alert);
+            ORB_WORK_PULSE_MS.store(now, Ordering::Relaxed);
             ORB_HOLD_UNTIL_MS.store(now + 2_200, Ordering::Relaxed);
         }
         OrbState::Idle => {}
@@ -232,11 +275,13 @@ pub fn orb_set_state(state: OrbState, target_xy: Option<(i32, i32)>) {
     if let Some((x, y)) = target_xy {
         ORB_TARGET_X.store(x, Ordering::Relaxed);
         ORB_TARGET_Y.store(y, Ordering::Relaxed);
-        ORB_HOLD_UNTIL_MS.store(now + 1_500, Ordering::Relaxed);
+        ORB_WORK_PULSE_MS.store(now, Ordering::Relaxed);
+        ORB_HOLD_UNTIL_MS.store(now + 1_650, Ordering::Relaxed);
     } else if state == OrbState::Idle && hold <= now {
         ORB_TARGET_X.store(-1, Ordering::Relaxed);
         ORB_TARGET_Y.store(-1, Ordering::Relaxed);
     }
+    wake_orb_window();
 }
 
 /// Benchmarks `render_orb_frame` over `bench_frames` frames and writes a crisp 144×144 PNG preview
@@ -252,12 +297,22 @@ pub fn render_orb_preview_png(
     use xcap::image::{ColorType, ImageEncoder};
 
     let mut buf = Box::new([0u8; ORB_BUF_BYTES]);
+    let work_energy = if state == OrbState::Idle { 0.0 } else { 0.95 };
+    let (reach_x, reach_y) = if state == OrbState::DesktopAct {
+        (0.86_f32, -0.50_f32)
+    } else {
+        (0.0, 0.0)
+    };
     let params = OrbRenderParams {
         state,
         phase,
         vel_x: 0.0,
         vel_y: 0.0,
         ram_used_pct,
+        visibility: 1.0,
+        work_energy,
+        reach_x,
+        reach_y,
         order: PixelOrder::RgbaPremul,
     };
     // Warm up OnceLock 3D scene + LUT once before timing
@@ -408,7 +463,9 @@ mod win32_layered {
     pub const AC_SRC_ALPHA: u8 = 0x01;
     pub const BI_RGB: u32 = 0;
     pub const DIB_RGB_COLORS: u32 = 0;
+    pub const SW_HIDE: i32 = 0;
     pub const SW_SHOWNOACTIVATE: i32 = 4;
+    pub const WM_APP_WAKE: u32 = 0x8001;
     pub const SM_CXSCREEN: i32 = 0;
     pub const SM_CYSCREEN: i32 = 1;
     pub const PM_REMOVE: u32 = 0x0001;
@@ -463,37 +520,10 @@ mod win32_layered {
             dw_milliseconds: u32,
             dw_wake_mask: u32,
         ) -> u32;
+        pub fn PostMessageW(hwnd: *mut c_void, msg: u32, wp: usize, lp: isize) -> i32;
     }
 
     pub const QS_ALLINPUT: u32 = 0x04FF;
-
-    #[repr(C)]
-    pub struct MemoryStatusEx {
-        pub dw_length: u32,
-        pub dw_memory_load: u32,
-        pub ull_total_phys: u64,
-        pub ull_avail_phys: u64,
-        pub ull_total_page_file: u64,
-        pub ull_avail_page_file: u64,
-        pub ull_total_virtual: u64,
-        pub ull_avail_virtual: u64,
-        pub ull_avail_extended_virtual: u64,
-    }
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        pub fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
-    }
-
-    pub unsafe fn sample_host_ram_pct() -> Option<u8> {
-        let mut ms: MemoryStatusEx = unsafe { std::mem::zeroed() };
-        ms.dw_length = std::mem::size_of::<MemoryStatusEx>() as u32;
-        if unsafe { GlobalMemoryStatusEx(&mut ms) } != 0 {
-            Some((ms.dw_memory_load.min(100)) as u8)
-        } else {
-            None
-        }
-    }
 
     #[link(name = "gdi32")]
     unsafe extern "system" {
@@ -622,7 +652,9 @@ fn ensure_assistant_orb_thread() {
                     return;
                 }
                 let _old_bmp = SelectObject(mem_dc, hbmp);
-                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                ORB_HWND.store(hwnd as isize, Ordering::Release);
+                // Start HIDDEN until real work manifests the orb!
+                let _ = ShowWindow(hwnd, SW_HIDE);
 
                 let blend = BlendFunction {
                     blend_op: AC_SRC_OVER,
@@ -634,22 +666,16 @@ fn ensure_assistant_orb_thread() {
                 let size = Size { cx: dim, cy: dim };
                 let mut msg: Msg = std::mem::zeroed();
                 let mut phase = 0.0_f32;
+                let mut visibility = 0.0_f32;
+                let mut smooth_work = 0.0_f32;
+                let mut is_visible = false;
                 let mut last_frame = Instant::now();
-                let mut last_ram_sample = Instant::now() - Duration::from_secs(5);
 
                 loop {
                     // Drain ALL pending Win32 messages immediately (keeps EnumWindows/WM_GETTEXT < 0.05 ms!)
                     while PeekMessageW(&mut msg, ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
                         TranslateMessage(&msg);
                         DispatchMessageW(&msg);
-                    }
-
-                    // Live host RAM heartbeat every 2s via 1-us GlobalMemoryStatusEx
-                    if last_ram_sample.elapsed() >= Duration::from_secs(2) {
-                        if let Some(pct) = sample_host_ram_pct() {
-                            ORB_RAM_PCT.store(pct, Ordering::Relaxed);
-                        }
-                        last_ram_sample = Instant::now();
                     }
 
                     let now = now_ms();
@@ -665,9 +691,48 @@ fn ensure_assistant_orb_thread() {
                     }
 
                     let state = OrbState::from_u8(ORB_STATE.load(Ordering::Relaxed));
+                    let active_work = state != OrbState::Idle || hold > now;
+
+                    // Complete auto-hide when Idle & faded out -> 0.000% CPU sleeping on MsgWait(INFINITE)
+                    if !active_work && visibility <= 0.01 {
+                        if is_visible {
+                            let _ = ShowWindow(hwnd, SW_HIDE);
+                            is_visible = false;
+                        }
+                        vel_x = 0.0;
+                        vel_y = 0.0;
+                        smooth_work = 0.0;
+                        let _ = MsgWaitForMultipleObjects(0, ptr::null(), 0, u32::MAX, QS_ALLINPUT);
+                        last_frame = Instant::now();
+                        continue;
+                    }
+
+                    let dt = last_frame.elapsed().as_secs_f32().clamp(0.008, 0.08);
+                    last_frame = Instant::now();
+                    let dt_scale = dt * 60.0;
+
+                    if active_work {
+                        if !is_visible {
+                            let tx_init = ORB_TARGET_X.load(Ordering::Relaxed);
+                            let ty_init = ORB_TARGET_Y.load(Ordering::Relaxed);
+                            if tx_init >= 0 && ty_init >= 0 {
+                                cur_x = (tx_init - dim / 2).clamp(0, sw - dim) as f32;
+                                cur_y = (ty_init - dim / 2).clamp(0, sh - dim) as f32;
+                            } else {
+                                cur_x = home_x;
+                                cur_y = home_y;
+                            }
+                            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                            is_visible = true;
+                        }
+                        visibility = (visibility + dt * 5.8).min(1.0);
+                    } else {
+                        // Smooth dematerialization (~330 ms) when work finishes
+                        visibility = (visibility - dt * 3.0).max(0.0);
+                    }
+
                     let tx_raw = ORB_TARGET_X.load(Ordering::Relaxed);
                     let ty_raw = ORB_TARGET_Y.load(Ordering::Relaxed);
-
                     let (goal_x, goal_y) = if tx_raw >= 0 && ty_raw >= 0 {
                         (
                             (tx_raw - dim / 2).clamp(0, sw - dim) as f32,
@@ -678,23 +743,38 @@ fn ensure_assistant_orb_thread() {
                         (home_x, home_y + bob)
                     };
 
-                    // Frame-rate-independent dt physics & smooth 3D orbital precession
-                    let dt = last_frame.elapsed().as_secs_f32().clamp(0.008, 0.08);
-                    last_frame = Instant::now();
-                    let dt_scale = dt * 60.0;
-
-                    let stiffness = if tx_raw >= 0 { 0.22 } else { 0.12 };
+                    let stiffness = if tx_raw >= 0 { 0.24 } else { 0.14 };
                     let damping = 0.78_f32.powf(dt_scale);
                     vel_x = (vel_x + (goal_x - cur_x) * stiffness * dt_scale) * damping;
                     vel_y = (vel_y + (goal_y - cur_y) * stiffness * dt_scale) * damping;
                     cur_x += vel_x;
                     cur_y += vel_y;
+                    phase += dt * 1.65;
 
-                    let dist_to_goal = ((goal_x - cur_x).powi(2) + (goal_y - cur_y).powi(2)).sqrt();
-                    let settled_idle = state == OrbState::Idle && dist_to_goal < 4.0;
-                    phase += dt * 1.45;
+                    // Synchronize kinetic energy-wave hands with live work pulses
+                    let since_pulse = now.saturating_sub(ORB_WORK_PULSE_MS.load(Ordering::Relaxed));
+                    let target_work = if !active_work {
+                        0.0
+                    } else if since_pulse < 550 {
+                        1.0
+                    } else {
+                        0.72 + 0.18 * (phase * 3.0).sin().abs()
+                    };
+                    smooth_work += (target_work - smooth_work) * (dt * 9.0).min(1.0);
 
-                    // Render JARVIS 3D Neural-Filament frame directly into DIBSection (< 0.5 ms, 0 alloc!)
+                    let (reach_x, reach_y) = if tx_raw >= 0 && ty_raw >= 0 {
+                        let dx = goal_x - cur_x;
+                        let dy = goal_y - cur_y;
+                        let len = (dx * dx + dy * dy).sqrt();
+                        if len > 2.0 {
+                            (dx / len, dy / len)
+                        } else {
+                            (0.0, -1.0)
+                        }
+                    } else {
+                        (0.0, 0.0)
+                    };
+
                     let pixel_slice: &mut [u8; ORB_BUF_BYTES] =
                         &mut *(dib_bits as *mut [u8; ORB_BUF_BYTES]);
                     render_orb_frame(
@@ -705,6 +785,10 @@ fn ensure_assistant_orb_thread() {
                             vel_x,
                             vel_y,
                             ram_used_pct: ORB_RAM_PCT.load(Ordering::Relaxed) as f32,
+                            visibility,
+                            work_energy: smooth_work,
+                            reach_x,
+                            reach_y,
                             order: PixelOrder::BgraPremul,
                         },
                     );
@@ -717,10 +801,8 @@ fn ensure_assistant_orb_thread() {
                         hwnd, screen_dc, &dst_pt, &size, mem_dc, &src_pt, 0, &blend, ULW_ALPHA,
                     );
 
-                    // Silky 60 FPS active (16 ms) / smooth 30 FPS idle (33 ms); MsgWait wakes INSTANTLY
-                    // on WM_GETTEXT / EnumWindows so desktop queries never stall waiting on sleep!
-                    let frame_budget_ms = if settled_idle { 33u32 } else { 16u32 };
-                    let deadline = Instant::now() + Duration::from_millis(frame_budget_ms as u64);
+                    // Silky 60 FPS (16 ms) while manifested; wakes instantaneously on WM_GETTEXT / WM_APP_WAKE
+                    let deadline = Instant::now() + Duration::from_millis(16);
                     loop {
                         while PeekMessageW(&mut msg, ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
                             TranslateMessage(&msg);
@@ -801,10 +883,14 @@ fn ensure_assistant_orb_thread() {
                     return;
                 }
 
-                // Render initial frame into static buffer and keep state synced at 4 fps idle
+                // Render only while working; auto-sleep in Idle (0% wasted renders)
                 loop {
                     let state = OrbState::from_u8(ORB_STATE.load(Ordering::Relaxed));
-                    phase += if state == OrbState::Idle { 0.35 } else { 0.16 };
+                    if state == OrbState::Idle {
+                        thread::sleep(Duration::from_millis(120));
+                        continue;
+                    }
+                    phase += 0.12;
                     render_orb_frame(
                         &mut frame,
                         &OrbRenderParams {
@@ -813,11 +899,14 @@ fn ensure_assistant_orb_thread() {
                             vel_x: 0.0,
                             vel_y: 0.0,
                             ram_used_pct: ORB_RAM_PCT.load(Ordering::Relaxed) as f32,
+                            visibility: 1.0,
+                            work_energy: 0.9,
+                            reach_x: 0.0,
+                            reach_y: 0.0,
                             order: PixelOrder::RgbaPremul,
                         },
                     );
-                    let sleep_ms = if state == OrbState::Idle { 250 } else { 33 };
-                    thread::sleep(Duration::from_millis(sleep_ms));
+                    thread::sleep(Duration::from_millis(16));
                 }
             });
     });
@@ -836,7 +925,7 @@ pub fn flash_guide_halo(x: i32, y: i32, w: i32, h: i32, duration_ms: u64) {
     if cfg!(test) {
         return;
     }
-    orb_set_state(OrbState::DesktopAct, Some((x + w / 2, y + h / 2)));
+    orb_pulse_work(OrbState::DesktopAct, Some((x + w / 2, y + h / 2)));
 
     #[cfg(not(windows))]
     {

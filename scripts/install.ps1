@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  TotalControllerAI v3.0 Zero-Friction 1-Command Installer & Auto-Configurator (Windows 10/11).
+  TotalControllerAI v3.1 Zero-Friction 1-Command Installer & Auto-Configurator (Windows 10/11).
 .DESCRIPTION
   Works BOTH locally (`powershell -ExecutionPolicy Bypass -File scripts\install.ps1`)
   AND remotely in 1 command:
@@ -37,7 +37,7 @@ if ($PSScriptRoot -and (Test-Path (Join-Path $PSScriptRoot "..\rust-exoskeleton\
     if ($DryRun) {
       Write-Host "[DRY-RUN] Would clone $RepoUrl -> $Root" -ForegroundColor Yellow
     } else {
-      Write-Host "Installing TotalControllerAI v3.0 into $Root..." -ForegroundColor Cyan
+      Write-Host "Installing TotalControllerAI v3.1 into $Root..." -ForegroundColor Cyan
       if (Get-Command git -ErrorAction SilentlyContinue) {
         if (-not (Test-Path $Root)) {
           git clone "$RepoUrl.git" $Root

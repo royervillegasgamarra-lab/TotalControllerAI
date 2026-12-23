@@ -346,6 +346,10 @@ level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theigh
                     },
                     vel_y: 0.0,
                     ram_used_pct: 62.0,
+                    visibility: 1.0,
+                    work_energy: if state == OrbState::Idle { 0.0 } else { 0.9 },
+                    reach_x: 0.0,
+                    reach_y: 0.0,
                     order,
                 },
             );
@@ -367,6 +371,64 @@ level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theigh
             assert!(buf[center_idx + 3] >= 200);
         }
 
+        // Verify outer red/RAM circle is 100% removed in Idle (perimeter at r=68.5 is transparent)
+        render_orb_frame(
+            &mut buf,
+            &OrbRenderParams {
+                state: OrbState::Idle,
+                phase: 0.2,
+                visibility: 1.0,
+                work_energy: 0.0,
+                order: PixelOrder::RgbaPremul,
+                ..OrbRenderParams::default()
+            },
+        );
+        let top_ring_alpha = buf[(3 * ORB_DIM + (ORB_DIM / 2)) * 4 + 3];
+        assert_eq!(top_ring_alpha, 0, "outer circle ring must be removed");
+
+        // Verify auto-hide (visibility = 0.0) renders a 100% zeroed transparent buffer
+        render_orb_frame(
+            &mut buf,
+            &OrbRenderParams {
+                state: OrbState::Idle,
+                phase: 0.2,
+                visibility: 0.0,
+                work_energy: 0.0,
+                order: PixelOrder::RgbaPremul,
+                ..OrbRenderParams::default()
+            },
+        );
+        assert!(buf.iter().all(|&b| b == 0));
+
+        // Verify kinetic wave-hands stretch outward toward +X reach direction when working
+        render_orb_frame(
+            &mut buf,
+            &OrbRenderParams {
+                state: OrbState::CodeAst,
+                phase: 0.5,
+                visibility: 1.0,
+                work_energy: 1.0,
+                reach_x: 1.0,
+                reach_y: 0.0,
+                order: PixelOrder::RgbaPremul,
+                ..OrbRenderParams::default()
+            },
+        );
+        let y_mid = ORB_DIM / 2;
+        let mut right_hand_sum = 0u64;
+        let mut left_back_sum = 0u64;
+        for dy in -14_i32..=14 {
+            let py = (y_mid as i32 + dy) as usize;
+            for dx in 46..68usize {
+                right_hand_sum += buf[(py * ORB_DIM + (y_mid + dx)) * 4 + 3] as u64;
+                left_back_sum += buf[(py * ORB_DIM + (y_mid - dx)) * 4 + 3] as u64;
+            }
+        }
+        assert!(
+            right_hand_sum > left_back_sum * 2,
+            "kinetic wave-hands should reach toward +X target ({right_hand_sum} vs {left_back_sum})"
+        );
+
         // Verify directional thrust tail renders behind velocity (+X glide -> stronger alpha on left side)
         render_orb_frame(
             &mut buf,
@@ -375,11 +437,14 @@ level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theigh
                 phase: 0.5,
                 vel_x: 16.0,
                 vel_y: 0.0,
-                ram_used_pct: 50.0,
+                visibility: 1.0,
+                work_energy: 0.85,
+                reach_x: 0.0,
+                reach_y: 0.0,
                 order: PixelOrder::RgbaPremul,
+                ..OrbRenderParams::default()
             },
         );
-        let y_mid = ORB_DIM / 2;
         let left_tail_alpha = buf[(y_mid * ORB_DIM + (y_mid - 38)) * 4 + 3];
         let right_front_alpha = buf[(y_mid * ORB_DIM + (y_mid + 38)) * 4 + 3];
         assert!(left_tail_alpha > right_front_alpha);
@@ -391,5 +456,56 @@ level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theigh
         assert!(green[1] > green[0] && green[1] > green[2]);
         assert!(amber[0] > 0.9 && amber[1] > 0.5);
         assert!(red[0] > 0.9 && red[1] < 0.3);
+    }
+
+    #[test]
+    fn v31_fast_jpeg_2x2_stitcher_and_sweep_capture_governance_work() {
+        use crate::capture::{encode_fast_inline_jpeg, stitch_2x2_contact_grid_jpeg};
+
+        let mut f1 = RgbaImage::new(640, 360);
+        for (x, y, px) in f1.enumerate_pixels_mut() {
+            *px = Rgba([(x % 255) as u8, (y % 255) as u8, 120, 255]);
+        }
+        let mut f2 = f1.clone();
+        for (_, _, px) in f2.enumerate_pixels_mut() {
+            px.0[2] = 220;
+        }
+
+        // Fast JPEG encoder produces compact valid JPEG (Base64 starts with "/9j/" == 0xFF 0xD8 0xFF)
+        let (b64_single, len_single) =
+            encode_fast_inline_jpeg(&f1, 768, 78).expect("fast jpeg encode");
+        assert!(b64_single.starts_with("/9j/"), "expected JPEG SOI header");
+        assert!(len_single > 400 && len_single < 80_000);
+
+        // 2x2 contact grid stitcher composes 4 views cleanly with 2px dividers
+        let frames = vec![f1.clone(), f2.clone(), f1, f2];
+        let (b64_grid, len_grid, gw, gh) =
+            stitch_2x2_contact_grid_jpeg(&frames, 320).expect("2x2 stitch");
+        assert!(
+            b64_grid.starts_with("/9j/"),
+            "expected JPEG grid SOI header"
+        );
+        assert!(len_grid > 1_000);
+        assert_eq!(gw, 320 * 2 + 2);
+        assert_eq!(gh, 180 * 2 + 2);
+
+        // SweepCapture dry-run mints 64-char intentDigest without moving cursor; Background blocks it
+        let ks = KillSwitch::new_inactive();
+        let sweep = DesktopAction::SweepCapture {
+            x: Some(500),
+            y: Some(500),
+            button: "middle".to_string(),
+            sweep_dx: 160,
+            sweep_dy: 0,
+            views: 4,
+            settle_ms: 100,
+            normalized: true,
+            window_title: None,
+            max_width: 768,
+        };
+        let dry = dispatch_action(DesktopMode::DryRun, sweep.clone(), &ks).expect("dry sweep");
+        assert!(!dry.executed);
+        assert_eq!(dry.intent_digest.len(), 64);
+        assert!(dispatch_action(DesktopMode::Background, sweep, &ks).is_err());
     }
 }

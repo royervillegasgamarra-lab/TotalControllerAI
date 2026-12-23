@@ -273,11 +273,12 @@ pub fn prune_captures(
         if !path.is_file() {
             continue;
         }
-        let is_png = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("png"));
-        if !is_png {
+        let is_capture_img = path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+            e.eq_ignore_ascii_case("png")
+                || e.eq_ignore_ascii_case("jpg")
+                || e.eq_ignore_ascii_case("jpeg")
+        });
+        if !is_capture_img {
             continue;
         }
         let Ok(meta) = entry.metadata() else {

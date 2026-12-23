@@ -9,20 +9,23 @@ use serde::{Deserialize, Serialize};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
     MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
-    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
-    MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN,
-    VK_END, VK_ESCAPE, VK_F1, VK_F2, VK_F3, VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_F10,
-    VK_F11, VK_F12, VK_HOME, VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT,
-    VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
+    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput,
+    VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F2, VK_F3,
+    VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_F10, VK_F11, VK_F12, VK_HOME, VK_LEFT, VK_LWIN,
+    VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 
-use crate::capture::{fast_screen_dhash_probe, wait_for_visual_settle};
+use crate::capture::{
+    capture_raw_frame, fast_screen_dhash_probe, stitch_2x2_contact_grid_jpeg,
+    trim_working_set_if_windows, wait_for_visual_settle,
+};
 use crate::dpi_win32::{
     find_window, focus_window_by_hwnd, init_dpi_awareness, normalize_coord, virtual_screen_bounds,
 };
 use crate::killswitch::KillSwitch;
 use crate::ocr::{find_ocr_text_target, lookup_cached_ocr_target, wait_for_ocr_text};
-use crate::overlay::{OrbState, flash_guide_halo, orb_set_state};
+use crate::overlay::{OrbState, flash_guide_halo, orb_pulse_work};
 use crate::platform::current_backend;
 use crate::uia::{execute_uia_pattern_on_ref, lookup_cached_uia_target};
 
@@ -258,10 +261,53 @@ pub enum DesktopAction {
     Hotkey {
         keys: String,
     },
+    /// Multi-angle live viewport orbit/pan sweep + 2×2 studio contact sheet JPEG in 1 single MCP turn.
+    SweepCapture {
+        #[serde(default)]
+        x: Option<i32>,
+        #[serde(default)]
+        y: Option<i32>,
+        #[serde(default = "default_middle_button")]
+        button: String,
+        #[serde(default = "default_sweep_dx")]
+        sweep_dx: i32,
+        #[serde(default)]
+        sweep_dy: i32,
+        #[serde(default = "default_sweep_views")]
+        views: usize,
+        #[serde(default = "default_sweep_settle_ms")]
+        settle_ms: u64,
+        #[serde(default)]
+        normalized: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window_title: Option<String>,
+        #[serde(default = "default_sweep_max_width")]
+        max_width: u32,
+    },
 }
 
 fn default_left_button() -> String {
     "left".to_string()
+}
+
+fn default_middle_button() -> String {
+    "middle".to_string()
+}
+
+fn default_sweep_dx() -> i32 {
+    160
+}
+
+fn default_sweep_views() -> usize {
+    4
+}
+
+fn default_sweep_settle_ms() -> u64 {
+    110
+}
+
+fn default_sweep_max_width() -> u32 {
+    768
 }
 
 fn default_drag_ms() -> u64 {
@@ -318,6 +364,12 @@ pub struct ActionReport {
     pub dispatch_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub app_response_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inline_mime_type: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inline_bytes: Option<usize>,
+    #[serde(skip)]
+    pub inline_base64: Option<String>,
 }
 
 /// Converts ByteDance UI-TARS `0..1000` normalized coordinates back into physical virtual-screen pixels.
@@ -432,6 +484,11 @@ pub(crate) fn click_physical_win32(
     let (dx, dy) = abs_virtual_xy(x, y);
     let (down_flag, up_flag) = if button.eq_ignore_ascii_case("right") {
         (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP)
+    } else if button.eq_ignore_ascii_case("middle")
+        || button.eq_ignore_ascii_case("mid")
+        || button.eq_ignore_ascii_case("mmb")
+    {
+        (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP)
     } else {
         (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP)
     };
@@ -610,6 +667,11 @@ fn drag_physical(
 ) -> Result<String> {
     let (down_flag, up_flag) = if button.eq_ignore_ascii_case("right") {
         (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP)
+    } else if button.eq_ignore_ascii_case("middle")
+        || button.eq_ignore_ascii_case("mid")
+        || button.eq_ignore_ascii_case("mmb")
+    {
+        (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP)
     } else {
         (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP)
     };
@@ -675,6 +737,9 @@ fn drag_physical(
             },
         }]);
         kill_switch.update_cursor_anchor(cur_x, cur_y);
+        if i % 4 == 0 {
+            orb_pulse_work(OrbState::DesktopAct, Some((cur_x, cur_y)));
+        }
         last_px = cur_x;
         last_py = cur_y;
     }
@@ -717,6 +782,11 @@ fn drag_physical(
     })?;
     let btn = if button.eq_ignore_ascii_case("right") {
         "3"
+    } else if button.eq_ignore_ascii_case("middle")
+        || button.eq_ignore_ascii_case("mid")
+        || button.eq_ignore_ascii_case("mmb")
+    {
+        "2"
     } else {
         "1"
     };
@@ -855,7 +925,7 @@ fn execute_single_action(action: &DesktopAction, kill_switch: &KillSwitch) -> Re
             normalized,
         } => {
             let (px, py) = resolve_xy(*x, *y, *normalized);
-            orb_set_state(OrbState::DesktopAct, Some((px, py)));
+            orb_pulse_work(OrbState::DesktopAct, Some((px, py)));
             click_physical(px, py, button, kill_switch)
         }
         DesktopAction::DoubleClick {
@@ -865,7 +935,7 @@ fn execute_single_action(action: &DesktopAction, kill_switch: &KillSwitch) -> Re
             normalized,
         } => {
             let (px, py) = resolve_xy(*x, *y, *normalized);
-            orb_set_state(OrbState::DesktopAct, Some((px, py)));
+            orb_pulse_work(OrbState::DesktopAct, Some((px, py)));
             double_click_physical(px, py, button, kill_switch)
         }
         DesktopAction::Scroll {
@@ -874,7 +944,15 @@ fn execute_single_action(action: &DesktopAction, kill_switch: &KillSwitch) -> Re
             dx,
             dy,
             normalized,
-        } => scroll_physical(*x, *y, *dx, *dy, *normalized, kill_switch),
+        } => {
+            if let (Some(rx), Some(ry)) = (*x, *y) {
+                let (px, py) = resolve_xy(rx, ry, *normalized);
+                orb_pulse_work(OrbState::DesktopAct, Some((px, py)));
+            } else {
+                orb_pulse_work(OrbState::DesktopAct, None);
+            }
+            scroll_physical(*x, *y, *dx, *dy, *normalized, kill_switch)
+        }
         DesktopAction::Drag {
             from_x,
             from_y,
@@ -886,7 +964,7 @@ fn execute_single_action(action: &DesktopAction, kill_switch: &KillSwitch) -> Re
         } => {
             let (fx, fy) = resolve_xy(*from_x, *from_y, *normalized);
             let (tx, ty) = resolve_xy(*to_x, *to_y, *normalized);
-            orb_set_state(OrbState::DesktopAct, Some((tx, ty)));
+            orb_pulse_work(OrbState::DesktopAct, Some((tx, ty)));
             drag_physical(fx, fy, tx, ty, button, *duration_ms, kill_switch)
         }
         DesktopAction::Wait { ms } => wait_interruptible(*ms, kill_switch),
@@ -1001,8 +1079,98 @@ fn execute_single_action(action: &DesktopAction, kill_switch: &KillSwitch) -> Re
                 "highlighted:({px},{py},{w}x{h}) for {duration_ms}ms"
             ))
         }
-        DesktopAction::TypeText { text } => current_backend().inject_type(text, kill_switch),
-        DesktopAction::Hotkey { keys } => current_backend().inject_hotkey(keys),
+        DesktopAction::TypeText { text } => {
+            orb_pulse_work(OrbState::DesktopAct, None);
+            current_backend().inject_type(text, kill_switch)
+        }
+        DesktopAction::Hotkey { keys } => {
+            orb_pulse_work(OrbState::DesktopAct, None);
+            current_backend().inject_hotkey(keys)
+        }
+        DesktopAction::SweepCapture { .. } => Err(ExoError::InvalidInput(
+            "sweep-capture must be invoked as a top-level action (not nested inside sequence)"
+                .to_string(),
+        )),
+    }
+}
+
+type InlineImagePayload = (String, usize, &'static str);
+
+#[allow(clippy::too_many_arguments)]
+fn execute_sweep_capture(
+    x: Option<i32>,
+    y: Option<i32>,
+    button: &str,
+    sweep_dx: i32,
+    sweep_dy: i32,
+    views: usize,
+    settle_ms: u64,
+    normalized: bool,
+    window_title: Option<&str>,
+    max_width: u32,
+    kill_switch: &KillSwitch,
+) -> Result<(String, Option<InlineImagePayload>)> {
+    let view_count = views.clamp(2, 4);
+    let (ax, ay) = match (x, y) {
+        (Some(rx), Some(ry)) => resolve_xy(rx, ry, normalized),
+        _ => {
+            if let Some(win) = find_window(window_title) {
+                (
+                    win.bounds.x + win.bounds.w / 2,
+                    win.bounds.y + win.bounds.h / 2,
+                )
+            } else {
+                let vs = virtual_screen_bounds();
+                (vs.x + vs.w / 2, vs.y + vs.h / 2)
+            }
+        }
+    };
+
+    let mut frames = Vec::with_capacity(view_count);
+    orb_pulse_work(OrbState::DesktopAct, Some((ax, ay)));
+    frames.push(capture_raw_frame(window_title)?);
+
+    let dx = if sweep_dx == 0 && sweep_dy == 0 {
+        160
+    } else {
+        sweep_dx.clamp(-800, 800)
+    };
+    let dy = sweep_dy.clamp(-600, 600);
+    let settle_cap = settle_ms.clamp(60, 1_500);
+
+    for step_idx in 1..view_count {
+        if current_backend().poll_killswitch(kill_switch) {
+            return Err(ExoError::InvalidInput(
+                "sweep-capture aborted safely by Escx2 / Mouse-Opposition kill switch".to_string(),
+            ));
+        }
+        // On view 4 of a 4-view horizontal orbit, tilt slightly downward for a 3/4 top-angle look
+        let (step_dx, step_dy) = if view_count == 4 && step_idx == 3 && dy == 0 {
+            (dx / 2, 110)
+        } else {
+            (dx, dy)
+        };
+        let tx = ax + step_dx;
+        let ty = ay + step_dy;
+        orb_pulse_work(OrbState::DesktopAct, Some((tx, ty)));
+        let _ = drag_physical(ax, ay, tx, ty, button, 120, kill_switch)?;
+        let _ = wait_for_visual_settle(settle_cap, 65);
+        frames.push(capture_raw_frame(window_title)?);
+    }
+
+    let cell_w = (max_width / 2).clamp(256, 512);
+    let stitched = stitch_2x2_contact_grid_jpeg(&frames, cell_w);
+    drop(frames);
+    trim_working_set_if_windows();
+
+    match stitched {
+        Some((b64, bytes, gw, gh)) => Ok((
+            format!("sweep_capture:{view_count}_views:grid={gw}x{gh}:jpeg_bytes={bytes}"),
+            Some((b64, bytes, "image/jpeg")),
+        )),
+        None => Err(ExoError::InvalidInput(
+            "sweep-capture failed to stitch 2x2 contact sheet".to_string(),
+        )),
     }
 }
 
@@ -1181,6 +1349,9 @@ pub fn dispatch_action_with_governance(
                 ),
                 dispatch_ms: started.elapsed().as_millis() as u64,
                 app_response_ms: None,
+                inline_mime_type: None,
+                inline_bytes: None,
+                inline_base64: None,
             });
         }
         DesktopMode::Guide => {
@@ -1202,6 +1373,9 @@ pub fn dispatch_action_with_governance(
                 ),
                 dispatch_ms: started.elapsed().as_millis() as u64,
                 app_response_ms: None,
+                inline_mime_type: None,
+                inline_bytes: None,
+                inline_base64: None,
             });
         }
         DesktopMode::Background => {
@@ -1221,7 +1395,33 @@ pub fn dispatch_action_with_governance(
         None
     };
 
-    let output = execute_single_action(&action, kill_switch)?;
+    let (output, inline_payload) = match &action {
+        DesktopAction::SweepCapture {
+            x,
+            y,
+            button,
+            sweep_dx,
+            sweep_dy,
+            views,
+            settle_ms,
+            normalized,
+            window_title,
+            max_width,
+        } => execute_sweep_capture(
+            *x,
+            *y,
+            button,
+            *sweep_dx,
+            *sweep_dy,
+            *views,
+            *settle_ms,
+            *normalized,
+            window_title.as_deref(),
+            *max_width,
+            kill_switch,
+        )?,
+        _ => (execute_single_action(&action, kill_switch)?, None),
+    };
 
     let dispatch_ms = started.elapsed().as_millis() as u64;
 
@@ -1242,6 +1442,11 @@ pub fn dispatch_action_with_governance(
         None
     };
 
+    let (inline_base64, inline_bytes, inline_mime_type) = match inline_payload {
+        Some((b64, bytes, mime)) => (Some(b64), Some(bytes), Some(mime)),
+        None => (None, None, None),
+    };
+
     Ok(ActionReport {
         ok: true,
         executed: true,
@@ -1253,6 +1458,9 @@ pub fn dispatch_action_with_governance(
         note: None,
         dispatch_ms,
         app_response_ms,
+        inline_mime_type,
+        inline_bytes,
+        inline_base64,
     })
 }
 

@@ -346,6 +346,33 @@ fn parse_mcp_desktop_action(args: &Value) -> exo_core::Result<DesktopAction> {
                 .unwrap_or("")
                 .to_string(),
         }),
+        "sweep-capture" => Ok(DesktopAction::SweepCapture {
+            x: args.get("x").and_then(Value::as_i64).map(|v| v as i32),
+            y: args.get("y").and_then(Value::as_i64).map(|v| v as i32),
+            button: args
+                .get("button")
+                .and_then(Value::as_str)
+                .unwrap_or("middle")
+                .to_string(),
+            sweep_dx: args.get("sweepDx").and_then(Value::as_i64).unwrap_or(160) as i32,
+            sweep_dy: args.get("sweepDy").and_then(Value::as_i64).unwrap_or(0) as i32,
+            views: args
+                .get("views")
+                .and_then(Value::as_u64)
+                .map(|v| v as usize)
+                .unwrap_or(4),
+            settle_ms: args.get("settleMs").and_then(Value::as_u64).unwrap_or(110),
+            normalized,
+            window_title: args
+                .get("title")
+                .and_then(Value::as_str)
+                .map(ToString::to_string),
+            max_width: args
+                .get("maxWidth")
+                .and_then(Value::as_u64)
+                .map(|v| v as u32)
+                .unwrap_or(768),
+        }),
         other => Err(exo_core::ExoError::InvalidInput(format!(
             "Unsupported tca_screen_act action '{other}'"
         ))),
@@ -949,11 +976,15 @@ pub(crate) fn handle_mcp_tool_call(
                         .get("inlineImage")
                         .and_then(Value::as_bool)
                         .unwrap_or(true);
+                    let format_str = args.get("format").and_then(Value::as_str).unwrap_or("png");
+                    let fast_jpeg = format_str.eq_ignore_ascii_case("jpeg")
+                        || format_str.eq_ignore_ascii_case("jpg");
+                    let default_w = if fast_jpeg { 768 } else { 1024 };
                     let max_width = args
                         .get("maxWidth")
                         .and_then(Value::as_u64)
                         .map(|v| v as u32)
-                        .unwrap_or(1024);
+                        .unwrap_or(default_w);
                     let rep = capture_screen_with_options(
                         paths,
                         &CaptureOptions {
@@ -964,6 +995,7 @@ pub(crate) fn handle_mcp_tool_call(
                             annotate_som,
                             inline_image,
                             max_width,
+                            fast_jpeg,
                         },
                     )?;
                     let mut ev = SixClockEvent::now("tca_screen_observe.capture");
@@ -1033,10 +1065,22 @@ pub(crate) fn handle_mcp_tool_call(
             record_six_clock(paths, &ev);
 
             let mut out = serde_json::to_value(&rep)?;
+            if let (Some(b64), Some(mime)) = (&rep.inline_base64, rep.inline_mime_type)
+                && let Some(obj) = out.as_object_mut()
+            {
+                obj.insert(
+                    "__exoInlineImage".to_string(),
+                    json!({ "data": b64, "mimeType": mime }),
+                );
+            }
             let observe_after = args
                 .get("observeAfter")
                 .and_then(Value::as_str)
                 .unwrap_or("none");
+            let after_fast_jpeg = args
+                .get("format")
+                .and_then(Value::as_str)
+                .is_some_and(|f| f.eq_ignore_ascii_case("jpeg") || f.eq_ignore_ascii_case("jpg"));
             if rep.executed && observe_after.eq_ignore_ascii_case("uia") {
                 if let Ok(uia_rep) = inspect_window_uia(None, 35)
                     && let Some(obj) = out.as_object_mut()
@@ -1054,7 +1098,8 @@ pub(crate) fn handle_mcp_tool_call(
                         roi: None,
                         annotate_som: true,
                         inline_image: true,
-                        max_width: 1024,
+                        max_width: if after_fast_jpeg { 768 } else { 1024 },
+                        fast_jpeg: after_fast_jpeg,
                     },
                 )
                 && let Some(obj) = out.as_object_mut()
@@ -1736,6 +1781,15 @@ fn dispatch_screen(
                 _ => None,
             };
             let annotate_som = flag_bool(flags, "som") || flag_bool(flags, "annotate-som");
+            let fast_jpeg = flag_bool(flags, "jpeg")
+                || matches!(
+                    flags.get("format").map(String::as_str),
+                    Some("jpeg" | "jpg")
+                );
+            let max_width = flags
+                .get("max-width")
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(if fast_jpeg { 768 } else { 1024 });
             let report = capture_screen_with_options(
                 paths,
                 &CaptureOptions {
@@ -1745,7 +1799,8 @@ fn dispatch_screen(
                     roi,
                     annotate_som,
                     inline_image: false,
-                    max_width: 1024,
+                    max_width,
+                    fast_jpeg,
                 },
             )?;
             let mut ev = SixClockEvent::now("screen.capture");

@@ -9,7 +9,7 @@ members = [
 ]
 
 [workspace.package]
-version = "3.0.0"
+version = "3.1.0"
 edition = "2024"
 license = "MIT"
 
@@ -28,7 +28,15 @@ oxc_parser = "0.164"
 oxc_span = "0.164"
 uiautomation = "0.26"
 xcap = "0.10"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
 windows = { version = "0.101", features = [
+    "Foundation",
+    "Foundation_Collections",
+    "Globalization",
+    "Graphics_Imaging",
+    "Media_Ocr",
+    "Security_Cryptography",
+    "Storage_Streams",
     "Win32_Foundation",
     "Win32_Security",
     "Win32_System_ProcessStatus",

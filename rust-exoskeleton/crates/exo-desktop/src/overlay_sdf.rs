@@ -1,17 +1,19 @@
-//! Neural Orb v3.1 — Ultra-Fast Pure-Rust 3D Holographic Neural-Filament Renderer (`overlay_sdf.rs`).
+//! Neural Orb v3.2 — Auto-Hiding Pure-Rust 3D Holographic Neural-Filament Renderer (`overlay_sdf.rs`).
 //!
 //! 100% platform-independent, zero per-frame heap allocations: renders a precomputed 3D JARVIS-style
-//! holographic neural-circuit sphere (dense geodesic inner core, branching dendritic filaments,
-//! braided equatorial gyroscope ring, diagonal high-energy orbital slash ring, fragmented polar
-//! holographic shell crowns, directional glide thrust streaks, and a 2 px outer RAM-pressure arc)
-//! directly into a fixed `144 × 144 × 4` premultiplied BGRA/RGBA buffer (82,944 bytes).
-//!
-//! Performance: all 3D geometry (~1,750 filament segments), radial core bloom LUT, and outer RAM
-//! arc pixel indices are precomputed once via `OnceLock`. Per-frame work performs ONLY lightweight
-//! 3×3 matrix projections + anti-aliased additive line splatting + branchless HDR tone-mapping
-//! (ZERO per-pixel `atan2`/`exp`/`powf`/`sqrt`), rendering at < 0.5 ms/frame (2,000+ FPS capacity).
+//! holographic neural-circuit sphere directly into a fixed `144 × 144 × 4` premultiplied BGRA/RGBA
+//! buffer (82,944 bytes) with:
+//! - Dense geodesic inner neural core + branching dendritic filaments + braided equatorial gyro ring
+//!   + piercing diagonal orbital slash + detached polar holographic crowns.
+//! - **Zero outer red/border circle**: floats purely in open transparent alpha space.
+//! - **Synchronized kinetic energy-wave "hands"**: when working (`work_energy > 0`), articulated
+//!   holographic filament waves stretch outward from the sphere, reaching toward active screen
+//!   targets `(reach_x, reach_y)` or flexing symmetrically in sync with code edits, AST checks,
+//!   desktop clicks/drags, and 3D sculpting pulses.
+//! - **Smooth materialize / dematerialize (`visibility: 0.0..=1.0`)**: fades cleanly to 0% alpha
+//!   and hides completely when idle.
 
-use std::f32::consts::{FRAC_PI_2, PI, TAU};
+use std::f32::consts::{PI, TAU};
 use std::sync::OnceLock;
 
 pub const ORB_DIM: usize = 144;
@@ -59,12 +61,36 @@ pub struct OrbRenderParams {
     pub state: OrbState,
     /// Animation phase in radians
     pub phase: f32,
-    /// Glide velocity `(vx, vy)` in pixels/frame (drives directional thrust streaks)
+    /// Glide velocity `(vx, vy)` in pixels/frame (drives directional thrust streaks & forward reach)
     pub vel_x: f32,
     pub vel_y: f32,
-    /// Host RAM usage percentage `0.0..=100.0` (drives 2 px outer RAM-pressure arc)
+    /// Retained for API compatibility (outer RAM circle removed in v3.2)
     pub ram_used_pct: f32,
+    /// Materialization envelope `0.0` (hidden) .. `1.0` (fully manifested)
+    pub visibility: f32,
+    /// Active kinetic work intensity `0.0` (resting) .. `1.0` (extending energy-wave hands)
+    pub work_energy: f32,
+    /// Normalized directional reach vector `(reach_x, reach_y)` toward active screen/work target
+    pub reach_x: f32,
+    pub reach_y: f32,
     pub order: PixelOrder,
+}
+
+impl Default for OrbRenderParams {
+    fn default() -> Self {
+        Self {
+            state: OrbState::Idle,
+            phase: 0.0,
+            vel_x: 0.0,
+            vel_y: 0.0,
+            ram_used_pct: 50.0,
+            visibility: 1.0,
+            work_energy: 0.0,
+            reach_x: 0.0,
+            reach_y: 0.0,
+            order: PixelOrder::RgbaPremul,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -74,29 +100,14 @@ struct Seg3D {
     /// 0 = dense inner core, 1 = dendrites & mid-sphere web, 2 = equatorial gyro band,
     /// 3 = diagonal laser axis ring, 4 = polar holographic shell crowns
     layer: u8,
-    /// Relative radiance weight (0.0..=2.0)
     weight: f32,
-    /// Accent blend (0 = primary gold/state, 255 = secondary accent)
     accent: u8,
-}
-
-#[derive(Clone, Copy)]
-struct RamPixel {
-    idx: u16,
-    /// Clockwise normalized angle from 12 o'clock in `0.0..=1.0`
-    frac_cw: f32,
-    /// Anti-aliased ring mask in `0.0..=1.0`
-    mask: f32,
 }
 
 struct OrbScene3D {
     segments: Vec<Seg3D>,
-    /// Precomputed soft radial inner-core bloom + subtle dark-glass center backdrop (0..=400)
     core_glow_lut: Box<[u16; ORB_PIXELS]>,
-    /// Hard radial circular mask (corners strictly 0)
     in_bounds_mask: Box<[u8; ORB_PIXELS]>,
-    /// Only the ~860 pixels touching the 2 px outer RAM-pressure arc (0 atan2 per frame!)
-    ram_pixels: Vec<RamPixel>,
 }
 
 struct XorShift64(u64);
@@ -170,7 +181,6 @@ fn tangent_basis(n: [f32; 3]) -> ([f32; 3], [f32; 3]) {
     (t1, t2)
 }
 
-/// Generates a jagged circuit/dendrite polyline along a spherical shell or radial branch.
 #[allow(clippy::too_many_arguments)]
 fn push_circuit_branch(
     out: &mut Vec<Seg3D>,
@@ -188,7 +198,6 @@ fn push_circuit_branch(
     let mut heading = norm3(dir);
     for s in 0..steps {
         let (t1, t2) = tangent_basis(heading);
-        // Characteristic sharp circuit-board / Purkinje dendrite angular jitter
         let j1 = rng.signed() * 0.58;
         let j2 = rng.signed() * 0.58;
         let mut next = add3(
@@ -213,7 +222,6 @@ fn push_circuit_branch(
             scale3(heading, 0.65),
             add3(scale3(t1, j1 * 0.6), scale3(t2, j2 * 0.6)),
         ));
-        // Fork a crisp lateral twig midway through radial dendrites
         if s == steps / 2 && steps >= 5 && rng.f32() < 0.65 {
             let fork_dir = norm3(add3(scale3(heading, 0.5), scale3(t1, rng.signed() * 0.95)));
             push_circuit_branch(
@@ -237,10 +245,7 @@ fn build_scene_3d() -> OrbScene3D {
     let mut rng = XorShift64::new(0x7CA3_0001_CAFE_BABE);
     let mut segments = Vec::with_capacity(2200);
 
-    // =========================================================================
     // LAYER 0: Dense Luminous Inner Neural Core Sphere (r = 0.22..0.44)
-    // Creates the intricate glowing golden brain-core lattice at center
-    // =========================================================================
     let golden_angle = PI * (3.0 - 5.0_f32.sqrt());
     let core_nodes = 140usize;
     let mut core_pts: Vec<[f32; 3]> = Vec::with_capacity(core_nodes);
@@ -255,7 +260,6 @@ fn build_scene_3d() -> OrbScene3D {
             theta.sin() * r_xz * shell_r,
         ]);
     }
-    // Weave dense geodesic circuit traces across nearby core vertices
     for i in 0..core_nodes {
         let p = core_pts[i];
         let mut linked = 0usize;
@@ -263,9 +267,7 @@ fn build_scene_3d() -> OrbScene3D {
             let dx = p[0] - q[0];
             let dy = p[1] - q[1];
             let dz = p[2] - q[2];
-            let d2 = dx * dx + dy * dy + dz * dz;
-            if d2 < 0.036 {
-                // Midpoint kink for authentic jagged neural filigree
+            if dx * dx + dy * dy + dz * dz < 0.036 {
                 let mid = [
                     (p[0] + q[0]) * 0.5 + rng.signed() * 0.022,
                     (p[1] + q[1]) * 0.5 + rng.signed() * 0.022,
@@ -293,25 +295,17 @@ fn build_scene_3d() -> OrbScene3D {
             }
         }
     }
-    // Crisp concentric inner containment wireframe rings around core boundary (r = 0.44)
     for ring_idx in 0..3 {
         let n_seg = 44usize;
         let tilt = (ring_idx as f32) * 1.05 - 0.5;
-        let ct = tilt.cos();
-        let st = tilt.sin();
+        let (st, ct) = tilt.sin_cos();
         let r = 0.43 + (ring_idx as f32) * 0.015;
         for k in 0..n_seg {
             let a0 = (k as f32 / n_seg as f32) * TAU;
             let a1 = ((k + 1) as f32 / n_seg as f32) * TAU;
-            let x0 = a0.cos() * r;
-            let y0 = a0.sin() * r * ct;
-            let z0 = a0.sin() * r * st;
-            let x1 = a1.cos() * r;
-            let y1 = a1.sin() * r * ct;
-            let z1 = a1.sin() * r * st;
             segments.push(Seg3D {
-                p0: [x0, y0, z0],
-                p1: [x1, y1, z1],
+                p0: [a0.cos() * r, a0.sin() * r * ct, a0.sin() * r * st],
+                p1: [a1.cos() * r, a1.sin() * r * ct, a1.sin() * r * st],
                 layer: 0,
                 weight: 0.72,
                 accent: 0,
@@ -319,16 +313,13 @@ fn build_scene_3d() -> OrbScene3D {
         }
     }
 
-    // =========================================================================
     // LAYER 1: Radiating Branching Neural Dendrites + Mid-Sphere Web (r = 0.42..0.86)
-    // =========================================================================
     for _ in 0..42 {
         let dir = rand_unit_sphere(&mut rng);
-        let start = scale3(dir, 0.40);
         push_circuit_branch(
             &mut segments,
             &mut rng,
-            start,
+            scale3(dir, 0.40),
             dir,
             7,
             0.068,
@@ -338,7 +329,6 @@ fn build_scene_3d() -> OrbScene3D {
             0,
         );
     }
-    // Surface filigree dendrites creeping along outer sphere shell (r = 0.84)
     for _ in 0..34 {
         let n = rand_unit_sphere(&mut rng);
         let (t1, t2) = tangent_basis(n);
@@ -358,34 +348,22 @@ fn build_scene_3d() -> OrbScene3D {
         );
     }
 
-    // =========================================================================
     // LAYER 2: Equatorial Sweeping Braided Gyroscope Ring (tilted ~17°, r = 0.90..1.05)
-    // Signature horizontal sweeping golden band from the reference image
-    // =========================================================================
-    let eq_tilt: f32 = 0.29; // ~16.6 deg forward perspective tilt
-    let eq_ct = eq_tilt.cos();
-    let eq_st = eq_tilt.sin();
-    let eq_roll: f32 = -0.07;
-    let eq_cr = eq_roll.cos();
-    let eq_sr = eq_roll.sin();
+    let (eq_st, eq_ct) = 0.29_f32.sin_cos();
+    let (eq_sr, eq_cr) = (-0.07_f32).sin_cos();
     for strand in 0..4usize {
         let n_pts = 72usize;
         let r_base = 0.92 + (strand as f32) * 0.036;
         let mut prev: Option<[f32; 3]> = None;
         for k in 0..=n_pts {
-            // Subtle organic gap on back-right edge like the photo
             let a = (k as f32 / n_pts as f32) * TAU;
             let jitter_r = r_base + rng.signed() * 0.022;
-            let jitter_y = rng.signed() * 0.026;
             let lx = a.cos() * jitter_r;
-            let ly = jitter_y;
+            let ly = rng.signed() * 0.026;
             let lz = a.sin() * jitter_r;
-            // Apply tilt around X then subtle roll around Z
             let ty = ly * eq_ct - lz * eq_st;
             let tz = ly * eq_st + lz * eq_ct;
-            let rx = lx * eq_cr - ty * eq_sr;
-            let ry = lx * eq_sr + ty * eq_cr;
-            let pt = [rx, ry, tz];
+            let pt = [lx * eq_cr - ty * eq_sr, lx * eq_sr + ty * eq_cr, tz];
             if let Some(p0) = prev {
                 segments.push(Seg3D {
                     p0,
@@ -403,14 +381,9 @@ fn build_scene_3d() -> OrbScene3D {
         }
     }
 
-    // =========================================================================
     // LAYER 3: Diagonal Laser-Bright Axis Slash Ring (tilted ~56°, r = 0.94)
-    // Signature piercing diagonal golden-white beam across the sphere core
-    // =========================================================================
-    let diag_roll: f32 = 0.56; // classic top-left to bottom-right slash
-    let diag_yaw: f32 = 0.04;
-    let (dcr, dsr) = (diag_roll.cos(), diag_roll.sin());
-    let (dcy, dsy) = (diag_yaw.cos(), diag_yaw.sin());
+    let (dsr, dcr) = 0.56_f32.sin_cos();
+    let (dsy, dcy) = 0.04_f32.sin_cos();
     for strand in 0..3usize {
         let n_pts = 64usize;
         let r_base = 0.91 + (strand as f32) * 0.016;
@@ -418,16 +391,12 @@ fn build_scene_3d() -> OrbScene3D {
         for k in 0..=n_pts {
             let a = (k as f32 / n_pts as f32) * TAU;
             let j = if strand == 1 { 0.005 } else { 0.016 };
-            // Ring in YZ plane (nearly edge-on to camera -> bright slash beam!)
             let lx = rng.signed() * j;
             let ly = a.cos() * (r_base + rng.signed() * j);
             let lz = a.sin() * (r_base + rng.signed() * j);
-            // Yaw slightly around Y then roll diagonally around Z
             let yx = lx * dcy + lz * dsy;
             let yz = -lx * dsy + lz * dcy;
-            let fx = yx * dcr - ly * dsr;
-            let fy = yx * dsr + ly * dcr;
-            let pt = [fx, fy, yz];
+            let pt = [yx * dcr - ly * dsr, yx * dsr + ly * dcr, yz];
             if let Some(p0) = prev {
                 segments.push(Seg3D {
                     p0,
@@ -441,13 +410,10 @@ fn build_scene_3d() -> OrbScene3D {
         }
     }
 
-    // =========================================================================
     // LAYER 4: Outer Fragmented Polar Holographic Crown Shells (top & bottom caps + side arcs)
-    // Matches the detached golden circuit shell bands above/below the sphere
-    // =========================================================================
     for &pole_sign in &[-1.0_f32, 1.0_f32] {
         for band in 0..5usize {
-            let lat = pole_sign * (1.02 + (band as f32) * 0.075); // ~58°..80° latitude
+            let lat = pole_sign * (1.02 + (band as f32) * 0.075);
             let r_band = 0.98 + (band as f32) * 0.014;
             let span_start =
                 -1.15 + rng.signed() * 0.25 + if pole_sign < 0.0 { 0.35 } else { -0.25 };
@@ -458,8 +424,7 @@ fn build_scene_3d() -> OrbScene3D {
                 let u = k as f32 / steps as f32;
                 let lon = span_start + (span_end - span_start) * u;
                 let lat_j = lat + rng.signed() * 0.028;
-                let cl = lat_j.cos();
-                let sl = lat_j.sin();
+                let (sl, cl) = lat_j.sin_cos();
                 let pt = [
                     lon.sin() * cl * r_band,
                     sl * r_band,
@@ -478,7 +443,6 @@ fn build_scene_3d() -> OrbScene3D {
             }
         }
     }
-    // Right/left sweeping outer crescent shell arcs (r = 0.97)
     for &side in &[-1.0_f32, 1.0_f32] {
         for arc in 0..3usize {
             let r_arc = 0.95 + (arc as f32) * 0.026;
@@ -486,8 +450,7 @@ fn build_scene_3d() -> OrbScene3D {
             let steps = 16usize;
             let mut prev: Option<[f32; 3]> = None;
             for k in 0..=steps {
-                let u = (k as f32 / steps as f32) * 1.4 - 0.7;
-                let lat = u + rng.signed() * 0.03;
+                let lat = (k as f32 / steps as f32) * 1.4 - 0.7 + rng.signed() * 0.03;
                 let lon = lon_base + rng.signed() * 0.04;
                 let pt = [
                     lon.sin() * lat.cos() * r_arc,
@@ -508,15 +471,10 @@ fn build_scene_3d() -> OrbScene3D {
         }
     }
 
-    // =========================================================================
-    // PRECOMPUTED PIXEL LUTS (Zero `sqrt` / `exp` / `atan2` in per-frame render!)
-    // =========================================================================
+    // PRECOMPUTED PIXEL LUTS (Zero per-frame `sqrt` / `exp` / `atan2`, ZERO outer ring!)
     let mut core_glow_lut = Box::new([0u16; ORB_PIXELS]);
     let mut in_bounds_mask = Box::new([0u8; ORB_PIXELS]);
-    let mut ram_pixels = Vec::with_capacity(960);
-
     let half = (ORB_DIM as f32) * 0.5;
-    let ram_r = 68.5_f32;
 
     for py in 0..ORB_DIM {
         let y = (py as f32 + 0.5) - half;
@@ -525,31 +483,16 @@ fn build_scene_3d() -> OrbScene3D {
             let r = (x * x + y * y).sqrt();
             let idx = py * ORB_DIM + px;
 
-            if r <= 70.5 {
+            // Smooth circular envelope strictly keeping corners 100% transparent
+            if r <= 70.0 {
                 in_bounds_mask[idx] = 255;
             }
 
-            // Controlled warm amber-gold inner glow (keeps internal geodesic filaments razor-sharp!)
-            if r < 56.0 {
-                let core = (-(r * r) / (2.0 * 11.5 * 11.5)).exp() * 440.0;
-                let halo = (-(r * r) / (2.0 * 28.0 * 28.0)).exp() * 58.0;
+            // Controlled warm amber-gold inner glow centered inside the 46px neural sphere
+            if r < 48.0 {
+                let core = (-(r * r) / (2.0 * 10.5 * 10.5)).exp() * 450.0;
+                let halo = (-(r * r) / (2.0 * 24.0 * 24.0)).exp() * 54.0;
                 core_glow_lut[idx] = (core + halo).round().min(560.0) as u16;
-            }
-
-            // Precompute exact anti-aliased pixels of the 2 px outer RAM-pressure arc
-            let dr = (r - ram_r).abs();
-            if dr < 1.55 {
-                let t = ((dr - 0.55) / 1.0).clamp(0.0, 1.0);
-                let mask = 1.0 - t * t * (3.0 - 2.0 * t);
-                if mask > 0.01 {
-                    let angle = y.atan2(x);
-                    let frac_cw = (angle + FRAC_PI_2).rem_euclid(TAU) / TAU;
-                    ram_pixels.push(RamPixel {
-                        idx: idx as u16,
-                        frac_cw,
-                        mask,
-                    });
-                }
             }
         }
     }
@@ -558,7 +501,6 @@ fn build_scene_3d() -> OrbScene3D {
         segments,
         core_glow_lut,
         in_bounds_mask,
-        ram_pixels,
     }
 }
 
@@ -568,76 +510,67 @@ fn scene_3d() -> &'static OrbScene3D {
 }
 
 /// Returns `(deep_rgb, primary_rgb, secondary_rgb, hot_core_rgb)` in `0.0..=1.0`.
-/// Default `Idle` and `Thinking` render the signature warm golden-amber JARVIS neural sphere.
 fn state_palette(state: OrbState) -> ([f32; 3], [f32; 3], [f32; 3], [f32; 3]) {
     match state {
-        // Signature JARVIS Golden-Amber Neural Filament Sphere
         OrbState::Idle => (
             [0.72, 0.31, 0.07],
             [1.00, 0.68, 0.30],
             [1.00, 0.80, 0.48],
             [1.00, 0.96, 0.86],
         ),
-        // Accelerated luminous solar-gold core reasoning
         OrbState::Thinking => (
             [0.82, 0.38, 0.08],
             [1.00, 0.76, 0.28],
             [1.00, 0.90, 0.58],
             [1.00, 0.99, 0.92],
         ),
-        // Emerald-gold precision AST & code graph analysis
         OrbState::CodeAst => (
-            [0.05, 0.52, 0.34],
-            [0.18, 0.92, 0.62],
-            [1.00, 0.78, 0.36],
-            [0.92, 1.00, 0.96],
+            [0.18, 0.56, 0.34],
+            [0.98, 0.74, 0.28],
+            [0.24, 0.96, 0.68],
+            [0.95, 1.00, 0.94],
         ),
-        // Electric cyan-gold desktop actuation & glide
         OrbState::DesktopAct => (
-            [0.08, 0.40, 0.86],
-            [0.24, 0.78, 1.00],
-            [1.00, 0.76, 0.34],
-            [0.94, 0.98, 1.00],
+            [0.12, 0.46, 0.88],
+            [0.98, 0.72, 0.28],
+            [0.28, 0.84, 1.00],
+            [0.95, 0.98, 1.00],
         ),
-        // Teal holographic CDP browser lattice
         OrbState::BrowserCdp => (
-            [0.04, 0.50, 0.52],
-            [0.14, 0.88, 0.84],
-            [0.96, 0.78, 0.40],
-            [0.90, 1.00, 0.99],
+            [0.08, 0.52, 0.54],
+            [0.98, 0.72, 0.32],
+            [0.20, 0.92, 0.88],
+            [0.92, 1.00, 0.98],
         ),
-        // Molten copper-amber 3D sculpting furnace
         OrbState::Sculpt3D => (
             [0.78, 0.24, 0.05],
-            [1.00, 0.56, 0.14],
-            [1.00, 0.82, 0.34],
+            [1.00, 0.58, 0.14],
+            [1.00, 0.84, 0.36],
             [1.00, 0.96, 0.85],
         ),
-        // Royal gold + magenta neural self-evolution helix
         OrbState::SelfEvolve => (
             [0.64, 0.16, 0.56],
             [1.00, 0.74, 0.18],
-            [0.96, 0.32, 0.86],
+            [0.96, 0.36, 0.88],
             [1.00, 0.97, 0.88],
         ),
-        // Crimson-amber Kill-Switch / invariant alert flash
         OrbState::Alert => (
             [0.72, 0.06, 0.12],
-            [1.00, 0.20, 0.22],
-            [1.00, 0.58, 0.22],
+            [1.00, 0.22, 0.22],
+            [1.00, 0.60, 0.22],
             [1.00, 0.92, 0.90],
         ),
     }
 }
 
-/// Returns RGB for the 2 px outer RAM-pressure arc: green < 70%, amber 70–85%, red > 85%.
+/// Retained public helper mapping RAM usage to green (<70%), amber (70–85%), red (>85%).
 pub fn ram_pressure_rgb(ram_used_pct: f32) -> [f32; 3] {
     if ram_used_pct > 85.0 {
-        [0.96, 0.20, 0.26] // crimson red
+        [0.96, 0.20, 0.26]
     } else if ram_used_pct >= 70.0 {
-        [0.98, 0.68, 0.12] // amber
+        [0.98, 0.68, 0.12]
     } else {
-        [0.10, 0.84, 0.48] // emerald green
+        [0.10, 0.84, 0.48]
     }
 }
 
@@ -647,7 +580,6 @@ struct Rot3 {
 }
 
 impl Rot3 {
-    /// Builds a fast yaw(Y) * pitch(X) * roll(Z) 3×3 rotation matrix.
     #[inline]
     fn from_euler(yaw: f32, pitch: f32, roll: f32) -> Self {
         let (sy, cy) = yaw.sin_cos();
@@ -672,7 +604,6 @@ impl Rot3 {
     }
 }
 
-/// Fast bilinear subpixel anti-aliased additive line rasterizer into the HDR energy buffers.
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn splat_aa_line(
@@ -694,7 +625,7 @@ fn splat_aa_line(
     let sy = dy * inv;
     let mut x = x0;
     let mut y = y0;
-    let e_base = intensity.clamp(0.0, 900.0);
+    let e_base = intensity.clamp(0.0, 950.0);
 
     for _ in 0..=steps {
         let ix = x.floor() as i32;
@@ -725,57 +656,150 @@ fn splat_aa_line(
     }
 }
 
-/// Renders one complete 144×144×4 premultiplied alpha frame of the JARVIS 3D Neural-Filament Orb
-/// directly into `buf` with zero heap allocations and zero per-pixel trig.
+/// Draws a single articulated holographic energy-wave "hand" stretching from radius `r_start`
+/// outward along `base_angle` with fluid sinusoidal wave articulation and 3 branching finger tips.
+#[allow(clippy::too_many_arguments)]
+fn draw_wave_hand(
+    energy: &mut [u16; ORB_PIXELS],
+    accent_buf: &mut [u8; ORB_PIXELS],
+    half: f32,
+    base_angle: f32,
+    r_start: f32,
+    reach_len: f32,
+    phase: f32,
+    hand_seed: f32,
+    work_energy: f32,
+) {
+    let (sa, ca) = base_angle.sin_cos();
+    let (px, py) = (-sa, ca); // perpendicular wave axis
+    let segs = 10usize;
+    let mut prev_x = half + ca * r_start;
+    let mut prev_y = half + sa * r_start;
+    let mut tip_x = prev_x;
+    let mut tip_y = prev_y;
+
+    for s in 1..=segs {
+        let u = s as f32 / segs as f32;
+        // Articulated sinusoidal wave flexing like an organic luminous arm
+        let flex = ((u * 4.2) - phase * 4.8 + hand_seed).sin() * (5.8 * u * work_energy);
+        let r = r_start + reach_len * u;
+        let nx = half + ca * r + px * flex;
+        let ny = half + sa * r + py * flex;
+
+        // Traveling kinetic pulse from inner sphere -> outstretched fingertips
+        let pulse_wave = 0.65 + 0.55 * ((u * 5.0) - phase * 6.5 + hand_seed).sin().max(0.0);
+        let intensity = (260.0 * work_energy * pulse_wave) * (1.15 - u * 0.45);
+        let accent = (120.0 + 135.0 * u).min(255.0) as u8;
+
+        splat_aa_line(
+            energy, accent_buf, prev_x, prev_y, nx, ny, intensity, accent,
+        );
+
+        // Twin fine braided companion filament around the main hand wave
+        let braid = ((u * 6.5) + phase * 5.2 + hand_seed).cos() * (2.6 * (1.0 - u * 0.3));
+        splat_aa_line(
+            energy,
+            accent_buf,
+            prev_x + px * braid * 0.6,
+            prev_y + py * braid * 0.6,
+            nx + px * braid,
+            ny + py * braid,
+            intensity * 0.58,
+            210,
+        );
+
+        prev_x = nx;
+        prev_y = ny;
+        if s == segs - 2 {
+            tip_x = nx;
+            tip_y = ny;
+        }
+    }
+
+    // 3 articulated energy "fingers" fanning out & curling dynamically at the hand tip
+    for &finger_idx in &[-1.0_f32, 0.0_f32, 1.0_f32] {
+        let spread =
+            finger_idx * (0.42 + 0.16 * (phase * 4.2 + hand_seed).sin()) * work_energy.max(0.3);
+        let f_ang = base_angle + spread;
+        let (fsa, fca) = f_ang.sin_cos();
+        let f_len = (7.5 + 4.5 * work_energy) * if finger_idx == 0.0 { 1.15 } else { 0.88 };
+        let mid_x = tip_x + fca * (f_len * 0.55);
+        let mid_y = tip_y + fsa * (f_len * 0.55);
+        let curl = (phase * 5.5 + hand_seed + finger_idx).sin() * 2.2;
+        let end_x = tip_x + fca * f_len - fsa * curl;
+        let end_y = tip_y + fsa * f_len + fca * curl;
+
+        splat_aa_line(
+            energy,
+            accent_buf,
+            tip_x,
+            tip_y,
+            mid_x,
+            mid_y,
+            255.0 * work_energy,
+            240,
+        );
+        splat_aa_line(
+            energy,
+            accent_buf,
+            mid_x,
+            mid_y,
+            end_x,
+            end_y,
+            195.0 * work_energy,
+            255,
+        );
+    }
+}
+
+/// Renders one complete 144×144×4 premultiplied alpha frame of Neural Orb v3.2 with zero heap
+/// allocations, zero outer red ring, smooth visibility scaling, and synchronized kinetic wave-hands.
 pub fn render_orb_frame(buf: &mut [u8; ORB_BUF_BYTES], params: &OrbRenderParams) {
+    let vis = params.visibility.clamp(0.0, 1.0);
+    if vis <= 0.01 {
+        buf.fill(0);
+        return;
+    }
+
     let scene = scene_3d();
     let phase = params.phase;
+    let work = params.work_energy.clamp(0.0, 1.0);
     let (deep, primary, secondary, core_col) = state_palette(params.state);
-    let ram_col = ram_pressure_rgb(params.ram_used_pct);
-    let ram_frac = (params.ram_used_pct / 100.0).clamp(0.0, 1.0);
 
-    // State-driven kinetic rotation speed + breathing pulse
     let (spin_mul, pulse_gain) = match params.state {
-        OrbState::Idle => (0.55_f32, 0.92 + 0.14 * (phase * 1.1).sin()),
-        OrbState::Thinking => (1.45_f32, 1.05 + 0.18 * (phase * 2.4).sin()),
-        OrbState::CodeAst => (1.10_f32, 1.02 + 0.12 * (phase * 2.0).sin()),
-        OrbState::DesktopAct => (1.65_f32, 1.12 + 0.14 * (phase * 3.0).sin()),
-        OrbState::BrowserCdp => (1.20_f32, 1.00 + 0.14 * (phase * 2.2).sin()),
-        OrbState::Sculpt3D => (0.95_f32, 1.08 + 0.16 * (phase * 1.8).sin()),
-        OrbState::SelfEvolve => (1.80_f32, 1.16 + 0.22 * (phase * 3.4).sin()),
-        OrbState::Alert => (2.30_f32, 0.90 + 0.45 * (phase * 7.5).sin().abs()),
+        OrbState::Idle => (0.55_f32, 0.90 + 0.12 * (phase * 1.1).sin()),
+        OrbState::Thinking => (1.45_f32, 1.04 + 0.18 * (phase * 2.4).sin()),
+        OrbState::CodeAst => (1.25_f32, 1.06 + 0.16 * (phase * 2.8).sin()),
+        OrbState::DesktopAct => (1.70_f32, 1.12 + 0.16 * (phase * 3.2).sin()),
+        OrbState::BrowserCdp => (1.30_f32, 1.04 + 0.16 * (phase * 2.5).sin()),
+        OrbState::Sculpt3D => (1.15_f32, 1.10 + 0.18 * (phase * 2.2).sin()),
+        OrbState::SelfEvolve => (1.85_f32, 1.16 + 0.22 * (phase * 3.6).sin()),
+        OrbState::Alert => (2.35_f32, 0.95 + 0.45 * (phase * 7.5).sin().abs()),
     };
 
-    // Only 5 rotation matrices (10 sin_cos calls total per frame!)
     let p = phase * spin_mul;
     let rots = [
-        // Layer 0: dense inner neural core spins briskly in dual-axis motion
         Rot3::from_euler(p * 0.95, p * 0.38, 0.12 * (p * 0.5).sin()),
-        // Layer 1: radiating dendrites & outer sphere web rotate smoothly
         Rot3::from_euler(p * 0.55, 0.18 * (p * 0.4).sin(), 0.08 * (p * 0.3).cos()),
-        // Layer 2: equatorial braided gyro ring precesses counter-clockwise
         Rot3::from_euler(-p * 0.82, 0.10 * (p * 0.6).cos(), 0.06 * (p * 0.5).sin()),
-        // Layer 3: diagonal high-energy laser slash ring rotates dynamically
         Rot3::from_euler(p * 0.42, 0.08 * (p * 0.7).sin(), p * 0.22),
-        // Layer 4: outer fragmented polar shell crowns counter-drift majestically
         Rot3::from_euler(-p * 0.34, 0.12 * (p * 0.35).sin(), 0.0),
     ];
 
-    // Stack-local L2-cache-hot HDR radiance buffer (zero heap allocations, 100% thread-safe)
     let mut energy = [0u16; ORB_PIXELS];
     let mut accent_buf = [0u8; ORB_PIXELS];
 
-    // 1. Seed warm radial core bloom from precomputed LUT (pure integer scale)
-    let glow_scale = ((pulse_gain * 256.0) as u32).min(420);
+    // 1. Seed warm radial core bloom scaled smoothly by materialization visibility
+    let glow_scale = ((pulse_gain * vis * 256.0) as u32).min(420);
     for (dst, &lut) in energy.iter_mut().zip(scene.core_glow_lut.iter()) {
         *dst = (((lut as u32) * glow_scale) >> 8) as u16;
     }
 
-    // 2. Project & splat all 3D holographic neural filaments with true perspective depth
+    // 2. Project & splat all 3D holographic neural filaments (smooth expand on materialize)
     let half = (ORB_DIM as f32) * 0.5;
-    let scale_px = 58.0_f32;
+    let scale_px = (45.5 + 3.0 * work) * (0.65 + 0.35 * vis);
     let cam_dist = 3.25_f32;
-    let base_gain = 195.0 * pulse_gain;
+    let base_gain = 205.0 * pulse_gain * vis;
 
     for seg in &scene.segments {
         let rot = &rots[seg.layer as usize];
@@ -790,7 +814,6 @@ pub fn render_orb_frame(buf: &mut [u8; ORB_BUF_BYTES], params: &OrbRenderParams)
         let sx1 = half + b[0] * inv_zb * scale_px;
         let sy1 = half - b[1] * inv_zb * scale_px;
 
-        // Volumetric depth brightness: front strands blaze hot white-gold, rear glow deep amber
         let z_mid = (a[2] + b[2]) * 0.5;
         let depth_cue = (0.36 + 0.64 * ((z_mid + 1.05) * 0.48).clamp(0.0, 1.0)) * seg.weight;
         let intensity = base_gain * depth_cue;
@@ -807,8 +830,66 @@ pub fn render_orb_frame(buf: &mut [u8; ORB_BUF_BYTES], params: &OrbRenderParams)
         );
     }
 
-    // 3. Directional thrust plasma streaks opposite velocity vector during glide to (x, y)
+    // 3. Synchronized Kinetic Energy-Wave "Hands" extending dynamically while working
     let speed2 = params.vel_x * params.vel_x + params.vel_y * params.vel_y;
+    let reach2 = params.reach_x * params.reach_x + params.reach_y * params.reach_y;
+    let effective_work = work.max(if speed2 > 0.25 { 0.85 } else { 0.0 }) * vis;
+
+    if effective_work > 0.04 {
+        let r_start = scale_px * 0.72;
+        if reach2 > 0.04 || speed2 > 0.25 {
+            // Directional reaching hands toward screen target / glide heading
+            let (rx, ry) = if reach2 > 0.04 {
+                (params.reach_x, params.reach_y)
+            } else {
+                let inv = 1.0 / speed2.sqrt();
+                (params.vel_x * inv, params.vel_y * inv)
+            };
+            let target_angle = ry.atan2(rx);
+            let reach_len = (16.0 + 16.0 * effective_work).min(30.0);
+            for (idx, &offset) in [-0.46_f32, 0.0_f32, 0.46_f32].iter().enumerate() {
+                let len_mul = if idx == 1 { 1.05 } else { 0.86 };
+                draw_wave_hand(
+                    &mut energy,
+                    &mut accent_buf,
+                    half,
+                    target_angle + offset,
+                    r_start,
+                    reach_len * len_mul,
+                    phase,
+                    idx as f32 * 2.1,
+                    effective_work,
+                );
+            }
+        } else {
+            // Articulated crafting wave-hands stretching & flexing symmetrically around the orb
+            let num_hands = match params.state {
+                OrbState::CodeAst | OrbState::SelfEvolve => 4usize,
+                OrbState::Sculpt3D | OrbState::BrowserCdp => 3usize,
+                _ => 2usize,
+            };
+            for h in 0..num_hands {
+                let base = (h as f32 / num_hands as f32) * TAU
+                    + phase * 0.45
+                    + 0.28 * (phase * 2.2 + h as f32 * 1.7).sin();
+                let beat = 0.76 + 0.24 * (phase * 4.0 + h as f32 * 1.4).sin();
+                let reach_len = (14.0 + 16.0 * effective_work * beat).min(29.0);
+                draw_wave_hand(
+                    &mut energy,
+                    &mut accent_buf,
+                    half,
+                    base,
+                    r_start,
+                    reach_len,
+                    phase,
+                    h as f32 * 1.9,
+                    effective_work,
+                );
+            }
+        }
+    }
+
+    // 4. Directional thrust plasma streaks opposite velocity vector during glide to (x, y)
     if speed2 > 0.16 {
         let speed = speed2.sqrt();
         let inv_s = 1.0 / speed;
@@ -816,10 +897,10 @@ pub fn render_orb_frame(buf: &mut [u8; ORB_BUF_BYTES], params: &OrbRenderParams)
         let dy = params.vel_y * inv_s;
         let px_perp = -dy;
         let py_perp = dx;
-        let strength = ((speed - 0.35) / 12.0).clamp(0.0, 1.0);
+        let strength = ((speed - 0.35) / 12.0).clamp(0.0, 1.0) * vis;
         for k in 0..9i32 {
-            let spread = (k - 4) as f32 * 4.2;
-            let len = (24.0 + 34.0 * strength) * (1.0 - (k - 4).abs() as f32 * 0.12);
+            let spread = (k - 4) as f32 * 3.8;
+            let len = (22.0 + 32.0 * strength) * (1.0 - (k - 4).abs() as f32 * 0.12);
             let x0 = half - dx * 12.0 + px_perp * spread;
             let y0 = half - dy * 12.0 + py_perp * spread;
             let x1 = x0 - dx * len + px_perp * (spread * 0.35);
@@ -837,7 +918,7 @@ pub fn render_orb_frame(buf: &mut [u8; ORB_BUF_BYTES], params: &OrbRenderParams)
         }
     }
 
-    // 4. Branchless HDR holographic tone-map -> strict premultiplied BGRA / RGBA
+    // 5. Branchless HDR holographic tone-map -> strict premultiplied BGRA / RGBA (NO outer ring!)
     let is_bgra = params.order == PixelOrder::BgraPremul;
     for idx in 0..ORB_PIXELS {
         let out_i = idx * 4;
@@ -857,16 +938,13 @@ pub fn render_orb_frame(buf: &mut [u8; ORB_BUF_BYTES], params: &OrbRenderParams)
             continue;
         }
 
-        // Normalize HDR radiance with warm amber preservation (hot white only at true filament intersections)
         let ef = (e as f32) * (1.0 / 340.0);
         let acc = (accent_buf[idx] as f32) * (1.0 / 255.0);
 
-        // Blend primary and secondary accent hues cleanly
         let pr = primary[0] + (secondary[0] - primary[0]) * acc;
         let pg = primary[1] + (secondary[1] - primary[1]) * acc;
         let pb = primary[2] + (secondary[2] - primary[2]) * acc;
 
-        // Crisp 3-stop holographic filament ramp: deep copper -> golden amber -> hot white-gold peaks
         let mid_t = (ef * 1.15).clamp(0.0, 1.0);
         let hot_t = ((ef - 1.35) * 0.42).clamp(0.0, 0.82);
 
@@ -874,59 +952,13 @@ pub fn render_orb_frame(buf: &mut [u8; ORB_BUF_BYTES], params: &OrbRenderParams)
         let cg = (deep[1] + (pg - deep[1]) * mid_t) * (1.0 - hot_t) + core_col[1] * hot_t;
         let cb = (deep[2] + (pb - deep[2]) * mid_t) * (1.0 - hot_t) + core_col[2] * hot_t;
 
-        // Alpha curve: strong crisp golden filaments (~0.98) with clean dark-glass contrast
-        let alpha = (1.0 - 1.0 / (1.0 + ef * 2.85)).clamp(0.0, 0.99);
+        let alpha = ((1.0 - 1.0 / (1.0 + ef * 2.85)) * vis).clamp(0.0, 0.99);
         let a_u8 = (alpha * 255.0 + 0.5) as u8;
         let a_f = (a_u8 as f32) * (1.0 / 255.0);
 
         let r_u8 = ((cr.clamp(0.0, 1.0) * a_f * 255.0 + 0.5) as u8).min(a_u8);
         let g_u8 = ((cg.clamp(0.0, 1.0) * a_f * 255.0 + 0.5) as u8).min(a_u8);
         let b_u8 = ((cb.clamp(0.0, 1.0) * a_f * 255.0 + 0.5) as u8).min(a_u8);
-
-        if is_bgra {
-            buf[out_i] = b_u8;
-            buf[out_i + 1] = g_u8;
-            buf[out_i + 2] = r_u8;
-            buf[out_i + 3] = a_u8;
-        } else {
-            buf[out_i] = r_u8;
-            buf[out_i + 1] = g_u8;
-            buf[out_i + 2] = b_u8;
-            buf[out_i + 3] = a_u8;
-        }
-    }
-
-    // 5. Stamp precomputed 2 px outer RAM-pressure arc (~860 pixels, zero atan2!)
-    for rp in &scene.ram_pixels {
-        let out_i = (rp.idx as usize) * 4;
-        let (rc, gc, bc, ra) = if rp.frac_cw <= ram_frac {
-            (ram_col[0], ram_col[1], ram_col[2], rp.mask * 0.90)
-        } else {
-            (0.32, 0.24, 0.16, rp.mask * 0.18)
-        };
-        let inv = 1.0 - ra;
-        let dst_a = (buf[out_i + 3] as f32) * (1.0 / 255.0);
-        let out_a = (ra + dst_a * inv).clamp(0.0, 1.0);
-        let a_u8 = (out_a * 255.0 + 0.5) as u8;
-
-        let (dst_r, dst_g, dst_b) = if is_bgra {
-            (
-                buf[out_i + 2] as f32 / 255.0,
-                buf[out_i + 1] as f32 / 255.0,
-                buf[out_i] as f32 / 255.0,
-            )
-        } else {
-            (
-                buf[out_i] as f32 / 255.0,
-                buf[out_i + 1] as f32 / 255.0,
-                buf[out_i + 2] as f32 / 255.0,
-            )
-        };
-
-        // Porter-Duff source-over in premultiplied space (strictly <= a_u8)
-        let r_u8 = (((rc * ra + dst_r * inv).clamp(0.0, 1.0) * 255.0 + 0.5) as u8).min(a_u8);
-        let g_u8 = (((gc * ra + dst_g * inv).clamp(0.0, 1.0) * 255.0 + 0.5) as u8).min(a_u8);
-        let b_u8 = (((bc * ra + dst_b * inv).clamp(0.0, 1.0) * 255.0 + 0.5) as u8).min(a_u8);
 
         if is_bgra {
             buf[out_i] = b_u8;

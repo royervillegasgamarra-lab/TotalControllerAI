@@ -110,7 +110,7 @@ pub fn process_mcp_message(paths: &ControlPaths, msg: &Value) -> Option<Value> {
 
     match method {
         "initialize" => {
-            exo_desktop::overlay::orb_set_state(exo_desktop::overlay::OrbState::Idle, None);
+            // Keep Neural Orb v3.2 hidden on connect; manifest only when real work starts
             exo_desktop::overlay::orb_play_cue(exo_desktop::overlay::HoloCue::Connect);
             let client_ver = params
                 .get("protocolVersion")
@@ -193,7 +193,7 @@ pub fn process_mcp_message(paths: &ControlPaths, msg: &Value) -> Option<Value> {
             } else {
                 exo_desktop::overlay::OrbState::Thinking
             };
-            exo_desktop::overlay::orb_set_state(active_orb_state, None);
+            exo_desktop::overlay::orb_pulse_work(active_orb_state, None);
             let t_call = std::time::Instant::now();
             let call_res = handle_mcp_tool_call(paths, name, &args);
             let call_ms = t_call.elapsed().as_millis() as u64;

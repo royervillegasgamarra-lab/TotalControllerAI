@@ -55,6 +55,25 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
+          body: |
+            ## TotalControllerAI ${{ github.ref_name }} — Cross-Platform Native Rust System-2 MCP Engine
+
+            ### Direct AI Agent Install (Paste 1 Prompt into Claude Code, Codex, Antigravity, Cursor, or Gemini CLI)
+            ```text
+            Install TotalControllerAI following https://raw.githubusercontent.com/royervillegasgamarra-lab/TotalControllerAI/main/llms-install.md
+            ```
+
+            ### 1-Command OS Install (No Rust Required)
+            - **Windows (PowerShell):** `irm https://raw.githubusercontent.com/royervillegasgamarra-lab/TotalControllerAI/main/scripts/install.ps1 | iex`
+            - **Linux (x64):** `curl -fsSL https://raw.githubusercontent.com/royervillegasgamarra-lab/TotalControllerAI/main/scripts/install.sh | bash`
+
+            ### Highlights in v3.1.0
+            - **Auto-Hiding 3D Neural Orb v3.2 + Kinetic Wave-Hands:** stays hidden (`SW_HIDE`, `0%` CPU) when idle, outer red RAM ring removed, smoothly manifests while working with articulated luminous energy-wave "hands" synced to code edits, clicks, drags, and 3D sculpts (`280–307 µs/frame`).
+            - **Pure In-Process Rust WinRT OCR (`Windows.Media.Ocr`):** `~145 ms` (5× faster than v3.0 — zero PowerShell subprocess, zero temp PNG disk I/O).
+            - **Fast 768px Q78 JPEG Capture (`format="jpeg"`):** `51–63 ms`, ~41 KB inline payload (~6× smaller than PNG).
+            - **1-Turn Multi-Angle Viewport Orbit (`tca_screen_act(action="sweep-capture")`):** 4 live viewport drags (including middle-mouse orbit) stitched into a 2×2 JPEG sheet in a single MCP turn.
+            - **Live Blender 2×2 Orbit Sheet (`tca_live_bridge.py` v3.1):** `< 400 ms` live Workbench 4-angle sheet + floating-island `MeshOracle` directly from open Blender.
+            - **Fast Vision Worker & CDP Launcher:** `integrations/fast-vision-loop.mjs` (sliding 1-frame VLM loop) + `scripts/start-cdp-brave.ps1`.
           files: |
             bin/totalcontrollerai.exe
             integrations/blender-addon/tca_live_bridge.py
