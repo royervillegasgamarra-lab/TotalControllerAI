@@ -22,6 +22,23 @@ So I built **TotalControllerAI v3.0** as a single compiled native Rust binary (`
 
 ---
 
+## Direct Agent Install (Paste 1 Link Into Any AI Agent)
+
+Just paste this single prompt into **Claude Code, Codex CLI, Antigravity, Cursor, or Gemini CLI**:
+
+```text
+Install TotalControllerAI v3.0 following https://raw.githubusercontent.com/royervillegasgamarra-lab/TotalControllerAI/main/llms-install.md
+```
+
+### 1-Click IDE Deep Links & Direct CLI Commands
+
+- **Direct Agent Install Spec URL:** [`llms-install.md`](https://raw.githubusercontent.com/royervillegasgamarra-lab/TotalControllerAI/main/llms-install.md)
+- **VS Code / GitHub Copilot (1-Click):** [`Install in VS Code`](https://insiders.vscode.dev/redirect/mcp/install?name=totalcontrollerai&config=%7B%22type%22%3A%22stdio%22%2C%22command%22%3A%22C%3A%5C%5CTotalControllerAI%5C%5Cbin%5C%5Ctotalcontrollerai.exe%22%2C%22args%22%3A%5B%22mcp%22%5D%2C%22env%22%3A%7B%22TOTALCONTROLLER_ROOT%22%3A%22C%3A%5C%5CTotalControllerAI%22%7D%7D) *(after running the 1-line binary installer below)*
+- **Cursor (1-Click):** [`Install in Cursor`](cursor://anysphere.cursor-deeplink/mcp/install?name=totalcontrollerai&config=eyJjb21tYW5kIjoiQzpcXFRvdGFsQ29udHJvbGxlckFJXFxiaW5cXHRvdGFsY29udHJvbGxlcmFpLmV4ZSIsImFyZ3MiOlsibWNwIl0sImVudiI6eyJUT1RBTENPTlRST0xMRVJfUk9PVCI6IkM6XFxUb3RhbENvbnRyb2xsZXJBSSJ9fQ==)
+- **Direct Prebuilt Executables:** [`totalcontrollerai.exe` (Windows x64)](https://github.com/royervillegasgamarra-lab/TotalControllerAI/releases/latest/download/totalcontrollerai.exe) · [`totalcontrollerai-linux-x64` (Linux x64)](https://github.com/royervillegasgamarra-lab/TotalControllerAI/releases/latest/download/totalcontrollerai-linux-x64)
+
+---
+
 ## 1-Command Install (No Rust Required — Downloads Prebuilt Executable)
 
 ### Windows 10/11 (PowerShell)
@@ -60,7 +77,16 @@ claude mcp add totalcontrollerai -e TOTALCONTROLLER_ROOT=C:\TotalControllerAI --
 claude mcp add totalcontrollerai -- ~/.local/bin/totalcontrollerai mcp
 ```
 
-### OpenAI Codex CLI (`~/.codex/config.toml`)
+### OpenAI Codex CLI
+```powershell
+# Windows (1-command CLI)
+codex mcp add totalcontrollerai --env TOTALCONTROLLER_ROOT=C:\TotalControllerAI -- C:\TotalControllerAI\bin\totalcontrollerai.exe mcp
+```
+```bash
+# Linux (1-command CLI)
+codex mcp add totalcontrollerai -- ~/.local/bin/totalcontrollerai mcp
+```
+Or in `~/.codex/config.toml`:
 ```toml
 [mcp_servers.totalcontrollerai]
 command = "C:\\TotalControllerAI\\bin\\totalcontrollerai.exe"
