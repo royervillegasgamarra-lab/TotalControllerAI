@@ -138,7 +138,12 @@ fn redact_inline_tokens(line: &str) -> String {
             current = replaced;
             bearer_search = token_start + "[REDACTED]".len();
         } else {
-            bearer_search = token_end.max(token_start + 1);
+            let next_after_start = current
+                .get(token_start..)
+                .and_then(|s| s.chars().next())
+                .map(|c| token_start + c.len_utf8())
+                .unwrap_or(current.len());
+            bearer_search = token_end.max(next_after_start).min(current.len());
         }
     }
 
@@ -267,5 +272,24 @@ mod tests {
         let (out, truncated) = truncate_utf8_budget("áéíóú", 4);
         assert!(truncated);
         assert!(out.starts_with("áé"));
+    }
+
+    #[test]
+    fn does_not_panic_on_utf8_after_bearer() {
+        let samples = [
+            "Header: Bearer áéíóú",
+            "Auth: Bearer “token_con_comillas”",
+            "Emoji: Bearer 🚀xyz",
+            "Trailing: Bearer ",
+            "Mixed: Bearer á then Authorization: Bearer eyJhbGciOiJIUzI1NiJ9",
+        ];
+        for s in samples {
+            let clean = redact_secrets(s);
+            assert!(!clean.contains("eyJhbGciOiJIUzI1NiJ9"));
+        }
+        assert!(
+            redact_secrets("Mixed: Bearer á then Authorization: Bearer eyJhbGciOiJIUzI1NiJ9")
+                .contains("Authorization: Bearer [REDACTED]")
+        );
     }
 }

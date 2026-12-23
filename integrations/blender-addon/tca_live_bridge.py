@@ -1,10 +1,10 @@
 bl_info = {
     "name": "TotalControllerAI Live 3D Socket Bridge",
     "author": "TotalControllerAI",
-    "version": (3, 1, 0),
+    "version": (3, 2, 0),
     "blender": (4, 0, 0),
     "location": "View3D > Sidebar > TotalControllerAI",
-    "description": "Local 127.0.0.1:9876 socket bridge for <400ms live Marble-Block sculpting, Mesh Oracle defect scan, and 2x2 multi-angle orbit sheets inside open Blender.",
+    "description": "Local 127.0.0.1:9876 zero-friction socket bridge for live Marble-Block sculpting (full DSL parity incl. tca_lattice_deform), Silhouette IoU 3x2/2x2 fast JPEG sheets, baseBlend, export, and Mesh Oracle inside open Blender.",
     "category": "3D View",
 }
 
@@ -52,6 +52,8 @@ def tca_pbr_material(name, base_color=(0.82, 0.80, 0.76, 1.0), roughness=0.35, m
     if bump_strength and bump_strength > 0.0 and "Normal" in bsdf.inputs:
         noise = nt.nodes.new("ShaderNodeTexNoise")
         noise.inputs["Scale"].default_value = float(bump_scale)
+        if "Detail" in noise.inputs:
+            noise.inputs["Detail"].default_value = 6.0
         bump = nt.nodes.new("ShaderNodeBump")
         bump.inputs["Strength"].default_value = float(bump_strength)
         nt.links.new(noise.outputs["Fac"], bump.inputs["Height"])
@@ -75,6 +77,10 @@ def tca_auto_fix_mesh(obj, merge_dist=0.0005):
     return obj
 
 
+def tca_recalc_normals(obj):
+    return tca_auto_fix_mesh(obj, merge_dist=0.0)
+
+
 def tca_metaball_sculpt(elements, name="OrganicCore", resolution=0.06, threshold=0.6):
     mb = bpy.data.metaballs.new(name=f"{name}_MB")
     mb.resolution = max(0.015, float(resolution))
@@ -86,6 +92,10 @@ def tca_metaball_sculpt(elements, name="OrganicCore", resolution=0.06, threshold
         el = mb.elements.new(type=spec.get("type", "BALL"))
         el.co = tuple(spec.get("co", (0.0, 0.0, 0.0)))
         el.radius = float(spec.get("radius", 0.3))
+        if "stiffness" in spec:
+            el.stiffness = float(spec["stiffness"])
+        if "negative" in spec:
+            el.use_negative = bool(spec["negative"])
         if "scale" in spec:
             sc = spec["scale"]
             el.size_x, el.size_y, el.size_z = float(sc[0]), float(sc[1]), float(sc[2])
@@ -199,6 +209,50 @@ def tca_sculpt_brush(obj, center, radius, delta, falloff="smooth", symmetry_x=Fa
     return obj
 
 
+def tca_lattice_deform(obj, control_fn, dims=(4, 4, 4)):
+    if obj is None or obj.type != "MESH":
+        return obj
+    bpy.context.view_layer.update()
+    bbox = [obj.matrix_world @ Vector(corner) for corner in obj.bound_box]
+    bmin = Vector((min(p.x for p in bbox), min(p.y for p in bbox), min(p.z for p in bbox)))
+    bmax = Vector((max(p.x for p in bbox), max(p.y for p in bbox), max(p.z for p in bbox)))
+    bsize = Vector((
+        max(bmax.x - bmin.x, 1e-3),
+        max(bmax.y - bmin.y, 1e-3),
+        max(bmax.z - bmin.z, 1e-3),
+    ))
+    bcenter = (bmin + bmax) * 0.5
+
+    lat_data = bpy.data.lattices.new("__TCA_Lat")
+    lat_data.points_u, lat_data.points_v, lat_data.points_w = int(dims[0]), int(dims[1]), int(dims[2])
+    lat_obj = bpy.data.objects.new("__TCA_LatObj", lat_data)
+    bpy.context.scene.collection.objects.link(lat_obj)
+    lat_obj.location = bcenter
+    lat_obj.scale = bsize
+
+    pu, pv, pw = lat_data.points_u, lat_data.points_v, lat_data.points_w
+    idx = 0
+    for iw in range(pw):
+        for iv in range(pv):
+            for iu in range(pu):
+                pt = lat_data.points[idx]
+                u = iu / max(1, pu - 1)
+                v = iv / max(1, pv - 1)
+                w = iw / max(1, pw - 1)
+                control_fn(u, v, w, pt)
+                idx += 1
+
+    mod = obj.modifiers.new(name="TCA_Lattice", type="LATTICE")
+    mod.object = lat_obj
+    bpy.ops.object.select_all(action="DESELECT")
+    obj.select_set(True)
+    bpy.context.view_layer.objects.active = obj
+    bpy.ops.object.modifier_apply(modifier=mod.name)
+    bpy.data.objects.remove(lat_obj, do_unlink=True)
+    bpy.data.lattices.remove(lat_data, do_unlink=True)
+    return tca_auto_fix_mesh(obj, merge_dist=0.0)
+
+
 def tca_voxel_union(objects, name="SculptedCore", voxel_size=0.025, smooth_iters=4):
     meshes = [o for o in objects if o is not None and o.type == "MESH"]
     if not meshes:
@@ -304,13 +358,167 @@ def _frame_live_viewport(center, radius):
         pass
 
 
-def tca_live_orbit_sheet(out_path=None, size=384):
-    """Renders a fast 2x2 multi-angle studio orbit sheet (Front | Side / 3/4 Hero | Top)
-    directly inside the running Blender process via BLENDER_WORKBENCH (<400 ms) and returns
-    {base64, bytes, layout} without mutating the user's scene permanently."""
+def _resize_rgba_nearest(arr, target_h, target_w):
+    h, w = arr.shape[0], arr.shape[1]
+    ys = np.clip((np.linspace(0, h - 1, target_h)).astype(np.int32), 0, h - 1)
+    xs = np.clip((np.linspace(0, w - 1, target_w)).astype(np.int32), 0, w - 1)
+    return arr[ys][:, xs]
+
+
+def _extract_fg_mask(rgba):
+    alpha = rgba[:, :, 3]
+    if float(np.min(alpha)) < 0.85 and float(np.max(alpha)) > 0.25:
+        return alpha > 0.2
+    rgb = rgba[:, :, :3]
+    border = np.concatenate([rgb[0, :], rgb[-1, :], rgb[:, 0], rgb[:, -1]], axis=0)
+    bg = np.median(border, axis=0)
+    dist = np.linalg.norm(rgb - bg, axis=2)
+    thresh = max(0.08, float(np.percentile(dist, 30)) + 0.07)
+    return dist > thresh
+
+
+def _normalize_mask_canvas(mask, size):
+    ys, xs = np.where(mask)
+    if len(ys) == 0:
+        return np.zeros((size, size), dtype=bool), 1.0
+    y0, y1 = int(ys.min()), int(ys.max()) + 1
+    x0, x1 = int(xs.min()), int(xs.max()) + 1
+    crop = mask[y0:y1, x0:x1]
+    ch, cw = crop.shape
+    aspect_wh = cw / max(1.0, float(ch))
+    pad = int(size * 0.08)
+    avail = max(8, size - 2 * pad)
+    scale = min(avail / max(1, cw), avail / max(1, ch))
+    nw = max(1, int(round(cw * scale)))
+    nh = max(1, int(round(ch * scale)))
+    iy = np.clip(np.linspace(0, ch - 1, nh).astype(np.int32), 0, ch - 1)
+    ix = np.clip(np.linspace(0, cw - 1, nw).astype(np.int32), 0, cw - 1)
+    resized = crop[iy][:, ix]
+    canvas = np.zeros((size, size), dtype=bool)
+    oy = (size - nh) // 2
+    ox = (size - nw) // 2
+    canvas[oy:oy + nh, ox:ox + nw] = resized
+    return canvas, aspect_wh
+
+
+def _compute_silhouette_oracle(ref_path, model_rgba, view_name, tile_size):
+    ref_img = bpy.data.images.load(ref_path, check_existing=False)
+    rw, rh = ref_img.size[0], ref_img.size[1]
+    ref_arr = np.array(ref_img.pixels[:], dtype=np.float32).reshape((rh, rw, 4))
+    bpy.data.images.remove(ref_img)
+
+    ref_mask_raw = _extract_fg_mask(ref_arr)
+    mod_mask_raw = model_rgba[:, :, 3] > 0.25
+
+    ref_norm, ref_aspect = _normalize_mask_canvas(ref_mask_raw, tile_size)
+    mod_norm, mod_aspect = _normalize_mask_canvas(mod_mask_raw, tile_size)
+
+    inter = np.logical_and(ref_norm, mod_norm)
+    union = np.logical_or(ref_norm, mod_norm)
+    inter_n = float(inter.sum())
+    union_n = float(union.sum())
+    ref_n = float(ref_norm.sum())
+    mod_n = float(mod_norm.sum())
+
+    iou = inter_n / max(1.0, union_n)
+    prec = inter_n / max(1.0, mod_n)
+    rec = inter_n / max(1.0, ref_n)
+    f1 = (2.0 * prec * rec) / max(1e-6, prec + rec)
+    aspect_err = abs(mod_aspect - ref_aspect) / max(1e-4, ref_aspect) * 100.0
+
+    mid = tile_size // 2
+
+    def region_delta(sl_y, sl_x):
+        r_sum = float(ref_norm[sl_y, sl_x].sum())
+        m_sum = float(mod_norm[sl_y, sl_x].sum())
+        denom = max(1.0, float(np.logical_or(ref_norm[sl_y, sl_x], mod_norm[sl_y, sl_x]).sum()))
+        return round((m_sum - r_sum) / denom * 100.0, 1)
+
+    top_d = region_delta(slice(mid, tile_size), slice(0, tile_size))
+    bot_d = region_delta(slice(0, mid), slice(0, tile_size))
+    left_d = region_delta(slice(0, tile_size), slice(0, mid))
+    right_d = region_delta(slice(0, tile_size), slice(mid, tile_size))
+
+    hints = []
+    if aspect_err > 12.0:
+        if mod_aspect > ref_aspect:
+            hints.append(f"Model silhouette is wider than reference (W/H {mod_aspect:.2f} vs {ref_aspect:.2f}); slim horizontally or increase height.")
+        else:
+            hints.append(f"Model silhouette is narrower than reference (W/H {mod_aspect:.2f} vs {ref_aspect:.2f}); widen silhouette or shorten height.")
+    if top_d < -10.0:
+        hints.append(f"Top silhouette under-filled ({top_d:+.1f}%); add/inflate upper crest, head, or crown mass.")
+    elif top_d > 10.0:
+        hints.append(f"Top silhouette over-protruding ({top_d:+.1f}%); shave/taper upper contour.")
+    if bot_d < -10.0:
+        hints.append(f"Bottom silhouette under-filled ({bot_d:+.1f}%); widen base/legs/pedestal.")
+    elif bot_d > 10.0:
+        hints.append(f"Bottom silhouette over-protruding ({bot_d:+.1f}%); slim lower mass.")
+    if left_d < -10.0:
+        hints.append(f"Left contour missing mass ({left_d:+.1f}%); expand -X side.")
+    elif left_d > 10.0:
+        hints.append(f"Left contour over-bulging ({left_d:+.1f}%); carve -X side inward.")
+    if right_d < -10.0:
+        hints.append(f"Right contour missing mass ({right_d:+.1f}%); expand +X side.")
+    elif right_d > 10.0:
+        hints.append(f"Right contour over-bulging ({right_d:+.1f}%); carve +X side inward.")
+
+    diff_tile = np.zeros((tile_size, tile_size, 4), dtype=np.float32)
+    diff_tile[:, :, :3] = 0.08
+    diff_tile[:, :, 3] = 1.0
+    only_ref = np.logical_and(ref_norm, np.logical_not(mod_norm))
+    only_mod = np.logical_and(mod_norm, np.logical_not(ref_norm))
+    diff_tile[inter] = [0.92, 0.94, 0.96, 1.0]
+    diff_tile[only_ref] = [0.16, 0.85, 0.35, 1.0]
+    diff_tile[only_mod] = [0.92, 0.22, 0.22, 1.0]
+
+    ref_tile = _resize_rgba_nearest(ref_arr, tile_size, tile_size)
+    ref_tile[:, :, 3] = 1.0
+
+    report = {
+        "view": view_name,
+        "silhouetteIou": round(iou, 4),
+        "precision": round(prec, 4),
+        "recall": round(rec, 4),
+        "f1Score": round(f1, 4),
+        "refAspectWh": round(ref_aspect, 3),
+        "modelAspectWh": round(mod_aspect, 3),
+        "aspectErrorPct": round(aspect_err, 2),
+        "topExcessPct": top_d,
+        "bottomExcessPct": bot_d,
+        "leftExcessPct": left_d,
+        "rightExcessPct": right_d,
+        "carvingHints": hints,
+    }
+    return report, ref_tile, diff_tile
+
+
+def _export_scene(export_path):
+    os.makedirs(os.path.dirname(os.path.abspath(export_path)), exist_ok=True)
+    ext = os.path.splitext(export_path)[1].lower()
+    if ext in (".glb", ".gltf"):
+        bpy.ops.export_scene.gltf(
+            filepath=export_path,
+            export_format="GLB" if ext == ".glb" else "GLTF_SEPARATE",
+        )
+    elif ext == ".obj":
+        bpy.ops.wm.obj_export(filepath=export_path)
+    elif ext == ".stl":
+        bpy.ops.wm.stl_export(filepath=export_path)
+    elif ext == ".fbx":
+        bpy.ops.export_scene.fbx(filepath=export_path)
+    else:
+        raise ValueError(f"Unsupported export extension '{ext}' (use .glb, .gltf, .obj, .stl, .fbx)")
+
+
+def tca_live_orbit_sheet(out_path=None, size=384, ref_path=None, ref_view="front", image_format="JPEG", jpeg_quality=82):
+    """Renders a fast 2x2 (or 3x2 with referenceImage Silhouette IoU) studio orbit sheet
+    directly inside the running Blender process via BLENDER_WORKBENCH and encodes as compact
+    JPEG (default) or PNG without mutating the user's scene permanently."""
     scene = bpy.context.scene
     render = scene.render
     tile = max(256, min(512, int(size)))
+    fmt_upper = str(image_format or "JPEG").strip().upper()
+    use_jpeg = fmt_upper in ("JPEG", "JPG")
     center, radius = _scene_mesh_bounds()
     _frame_live_viewport(center, radius)
 
@@ -322,6 +530,7 @@ def tca_live_orbit_sheet(out_path=None, size=384):
         "pct": render.resolution_percentage,
         "fmt": render.image_settings.file_format,
         "cm": render.image_settings.color_mode,
+        "quality": render.image_settings.quality,
         "filepath": render.filepath,
         "film_transparent": render.film_transparent,
     }
@@ -337,7 +546,7 @@ def tca_live_orbit_sheet(out_path=None, size=384):
         ("hero", Vector((radius * 2.2, -radius * 2.4, radius * 1.35)), "PERSP"),
         ("top", Vector((0.0, -0.001, radius * 3.2)), "ORTHO"),
     ]
-    tiles = []
+    tiles = {}
 
     try:
         render.engine = "BLENDER_WORKBENCH"
@@ -366,24 +575,62 @@ def tca_live_orbit_sheet(out_path=None, size=384):
             img = bpy.data.images.load(fpath, check_existing=False)
             arr = np.array(img.pixels[:], dtype=np.float32).reshape((tile, tile, 4))
             bpy.data.images.remove(img)
-            tiles.append(arr)
+            tiles[name] = arr
 
-        grid = np.zeros((tile * 2, tile * 2, 4), dtype=np.float32)
-        # Blender pixel buffer is bottom-to-top: top row in output is y=[tile:2*tile]
-        grid[tile:tile * 2, 0:tile, :] = tiles[0]          # Top-left: Front
-        grid[tile:tile * 2, tile:tile * 2, :] = tiles[1]   # Top-right: Side
-        grid[0:tile, 0:tile, :] = tiles[2]                 # Bottom-left: 3/4 Hero
-        grid[0:tile, tile:tile * 2, :] = tiles[3]          # Bottom-right: Top
-        # Crisp 2px dark center dividers
-        grid[tile - 1:tile + 1, :, :3] = 0.12
-        grid[:, tile - 1:tile + 1, :3] = 0.12
-        grid[:, :, 3] = 1.0
+        sil_report = None
+        ref_tile = None
+        diff_tile = None
+        if ref_path and os.path.isfile(ref_path):
+            target_view = (ref_view or "front").lower()
+            v_map = {v[0]: v for v in views}
+            v_spec = v_map.get(target_view, views[0])
+            cam_data.type = v_spec[2]
+            cam_data.ortho_scale = radius * 2.45
+            cam_data.lens = 48.0
+            cam_obj.location = center + v_spec[1]
+            _point_camera_at(cam_obj, center)
+            render.film_transparent = True
+            sil_path = os.path.join(tmp_dir, "__sil_alpha.png")
+            render.filepath = sil_path
+            bpy.ops.render.render(write_still=True)
+            simg = bpy.data.images.load(sil_path, check_existing=False)
+            sarr = np.array(simg.pixels[:], dtype=np.float32).reshape((tile, tile, 4))
+            bpy.data.images.remove(simg)
+            sil_report, ref_tile, diff_tile = _compute_silhouette_oracle(ref_path, sarr, target_view, tile)
 
-        sheet_path = out_path or os.path.join(tmp_dir, "live_orbit_sheet.png")
-        out_img = bpy.data.images.new("__TCA_LIVE_SHEET", width=tile * 2, height=tile * 2, alpha=False)
+        if ref_tile is not None and diff_tile is not None:
+            gw, gh = tile * 3, tile * 2
+            grid = np.zeros((gh, gw, 4), dtype=np.float32)
+            grid[tile:gh, 0:tile, :] = tiles["front"]
+            grid[tile:gh, tile:tile * 2, :] = tiles["side"]
+            grid[tile:gh, tile * 2:gw, :] = tiles["hero"]
+            grid[0:tile, 0:tile, :] = tiles["top"]
+            grid[0:tile, tile:tile * 2, :] = ref_tile
+            grid[0:tile, tile * 2:gw, :] = diff_tile
+            grid[tile - 1:tile + 1, :, :3] = 0.12
+            grid[:, tile - 1:tile + 1, :3] = 0.12
+            grid[:, tile * 2 - 1:tile * 2 + 1, :3] = 0.12
+            grid[:, :, 3] = 1.0
+            layout = "3x2-live-orbit [Top: Front | Side | 3/4 Hero; Bottom: Top | Reference | Silhouette Diff]"
+        else:
+            gw, gh = tile * 2, tile * 2
+            grid = np.zeros((gh, gw, 4), dtype=np.float32)
+            grid[tile:gh, 0:tile, :] = tiles["front"]
+            grid[tile:gh, tile:gw, :] = tiles["side"]
+            grid[0:tile, 0:tile, :] = tiles["hero"]
+            grid[0:tile, tile:gw, :] = tiles["top"]
+            grid[tile - 1:tile + 1, :, :3] = 0.12
+            grid[:, tile - 1:tile + 1, :3] = 0.12
+            grid[:, :, 3] = 1.0
+            layout = "2x2-live-orbit [Front | Side / Hero | Top]"
+
+        ext = "jpg" if use_jpeg else "png"
+        sheet_path = out_path or os.path.join(tmp_dir, f"live_orbit_sheet.{ext}")
+        out_img = bpy.data.images.new("__TCA_LIVE_SHEET", width=gw, height=gh, alpha=False)
         out_img.pixels.foreach_set(grid.ravel())
         out_img.filepath_raw = sheet_path
-        out_img.file_format = "PNG"
+        out_img.file_format = "JPEG" if use_jpeg else "PNG"
+        render.image_settings.quality = max(40, min(95, int(jpeg_quality)))
         out_img.save()
         bpy.data.images.remove(out_img)
 
@@ -392,7 +639,9 @@ def tca_live_orbit_sheet(out_path=None, size=384):
         return {
             "base64": base64.b64encode(raw_bytes).decode("ascii"),
             "bytes": len(raw_bytes),
-            "layout": "2x2-live-orbit [Front | Side / Hero | Top]",
+            "mimeType": "image/jpeg" if use_jpeg else "image/png",
+            "layout": layout,
+            "silhouetteOracle": sil_report,
         }
     finally:
         render.engine = saved["engine"]
@@ -402,6 +651,7 @@ def tca_live_orbit_sheet(out_path=None, size=384):
         render.resolution_percentage = saved["pct"]
         render.image_settings.file_format = saved["fmt"]
         render.image_settings.color_mode = saved["cm"]
+        render.image_settings.quality = saved["quality"]
         render.filepath = saved["filepath"]
         render.film_transparent = saved["film_transparent"]
         try:
@@ -504,29 +754,54 @@ def _mesh_oracle_summary():
 def _execute_live_request(payload):
     res = {
         "ok": False, "blenderVersion": bpy.app.version_string, "live": True,
-        "error": None, "meshOracle": None, "inlinePngBase64": None,
-        "contactSheetBytes": None, "layout": "live-viewport",
+        "error": None, "meshOracle": None, "silhouetteOracle": None,
+        "exportPath": None, "inlineImageBase64": None, "inlinePngBase64": None,
+        "inlineMimeType": None, "contactSheetBytes": None, "layout": "live-viewport",
     }
     try:
+        base_blend = payload.get("baseBlend")
+        if base_blend and os.path.isfile(base_blend):
+            bpy.ops.wm.open_mainfile(filepath=base_blend)
+
         script = payload.get("script", "")
         if script.strip():
             ns = {
                 "__name__": "__main__", "bpy": bpy, "bmesh": bmesh, "math": math, "Vector": Vector,
                 "tca_clear_scene": tca_clear_scene, "tca_pbr_material": tca_pbr_material,
-                "tca_auto_fix_mesh": tca_auto_fix_mesh, "tca_metaball_sculpt": tca_metaball_sculpt,
+                "tca_auto_fix_mesh": tca_auto_fix_mesh, "tca_recalc_normals": tca_recalc_normals,
+                "tca_metaball_sculpt": tca_metaball_sculpt,
                 "tca_skin_skeleton": tca_skin_skeleton, "tca_curve_loft": tca_curve_loft,
-                "tca_sculpt_brush": tca_sculpt_brush, "tca_voxel_union": tca_voxel_union,
+                "tca_sculpt_brush": tca_sculpt_brush, "tca_lattice_deform": tca_lattice_deform,
+                "tca_voxel_union": tca_voxel_union,
                 "tca_smooth_bevel": tca_smooth_bevel, "tca_live_orbit_sheet": tca_live_orbit_sheet,
             }
             exec(compile(script, "<tca_live_sculpt>", "exec"), ns, ns)
-        if payload.get("outBlend"):
-            bpy.ops.wm.save_as_mainfile(filepath=payload["outBlend"])
+
+        out_blend = payload.get("outBlend")
+        if out_blend:
+            os.makedirs(os.path.dirname(os.path.abspath(out_blend)), exist_ok=True)
+            bpy.ops.wm.save_as_mainfile(filepath=out_blend)
+
+        export_path = payload.get("exportPath")
+        if export_path:
+            _export_scene(export_path)
+            res["exportPath"] = export_path
+
         res["meshOracle"] = _mesh_oracle_summary()
         if payload.get("orbitSheet", False):
-            sheet = tca_live_orbit_sheet(size=int(payload.get("viewSize", 384)))
+            sheet = tca_live_orbit_sheet(
+                size=int(payload.get("viewSize", 384)),
+                ref_path=payload.get("referenceImage"),
+                ref_view=payload.get("referenceView", "front"),
+                image_format=payload.get("imageFormat", "JPEG"),
+                jpeg_quality=int(payload.get("jpegQuality", 82)),
+            )
+            res["inlineImageBase64"] = sheet["base64"]
             res["inlinePngBase64"] = sheet["base64"]
+            res["inlineMimeType"] = sheet["mimeType"]
             res["contactSheetBytes"] = sheet["bytes"]
             res["layout"] = sheet["layout"]
+            res["silhouetteOracle"] = sheet["silhouetteOracle"]
         res["ok"] = True
     except Exception as exc:
         res["error"] = f"{type(exc).__name__}: {exc}\n" + "".join(traceback.format_tb(exc.__traceback__)[-4:])

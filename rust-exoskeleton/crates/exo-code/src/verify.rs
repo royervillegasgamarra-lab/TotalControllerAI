@@ -1,11 +1,10 @@
 use std::collections::BTreeSet;
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::Instant;
 
 use exo_core::config::{ControlPaths, normalize_rel_path};
-use exo_core::git_info::{run_git, sha256_file};
-use exo_core::privacy::redact_secrets;
+use exo_core::git_info::{find_git_root, run_git, sha256_file};
 use exo_core::workspaces::Workspace;
 use exo_system::{HeavyTaskLock, RamAdmissionMode, check_ram_admission};
 use serde::Serialize;
@@ -16,18 +15,12 @@ use crate::graph::{
 };
 use crate::oracles::{
     BenchOracleOptions, DEFAULT_FALSIFY_SEED, DEFAULT_ORACLE_TIMEOUT_MS, FalsifyOracleOptions,
-    MutationOracleOptions, run_bench_oracle, run_falsify_oracle, run_mutation_oracle,
+    MutationOracleOptions, run_bench_oracle, run_cmd_with_timeout, run_falsify_oracle,
+    run_mutation_oracle,
 };
 use crate::parser::is_supported_js_ts;
 
-const ZERO_COST_ENV: &[(&str, &str)] = &[
-    ("AI_GENERATION_ENABLED", "false"),
-    ("AI_KILL_SWITCH", "true"),
-    ("SCIENTIFIC_SOURCES_ENABLED", "false"),
-    ("PDF_WORKER_ENABLED", "false"),
-    ("COREPACK_ENABLE_NETWORK", "0"),
-    ("npm_config_offline", "true"),
-];
+const DEFAULT_VERIFY_STEP_TIMEOUT_MS: u64 = 90_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum VerifyProfile {
@@ -136,41 +129,39 @@ struct CmdRun {
     stderr: String,
 }
 
-fn run_step_cmd(program: &Path, args: &[String], cwd: &Path) -> CmdRun {
-    let started = Instant::now();
-    let mut cmd = Command::new(program);
-    cmd.args(args).current_dir(cwd);
-    for (k, v) in ZERO_COST_ENV {
-        cmd.env(k, v);
-    }
-    if let Ok(user_profile) = std::env::var("USERPROFILE") {
-        let cargo_bin = Path::new(&user_profile).join(".cargo").join("bin");
-        if cargo_bin.is_dir()
-            && let Ok(existing_path) = std::env::var("PATH")
-        {
-            cmd.env("PATH", format!("{};{}", cargo_bin.display(), existing_path));
+fn verify_step_timeout_ms() -> u64 {
+    std::env::var("TOTALCONTROLLER_VERIFY_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|v| v.clamp(5_000, 600_000))
+        .unwrap_or(DEFAULT_VERIFY_STEP_TIMEOUT_MS)
+}
+
+fn run_step_cmd_timeout(program: &Path, args: &[String], cwd: &Path, timeout_ms: u64) -> CmdRun {
+    let out = run_cmd_with_timeout(program, args, cwd, timeout_ms);
+    let stderr = if out.timed_out {
+        if out.stderr.is_empty() {
+            format!("Step timed out after {timeout_ms} ms (process tree terminated)")
+        } else {
+            format!(
+                "Step timed out after {timeout_ms} ms (process tree terminated): {}",
+                out.stderr
+            )
         }
+    } else {
+        out.stderr
+    };
+    CmdRun {
+        ok: out.ok,
+        exit_code: if out.timed_out { -124 } else { out.exit_code },
+        ms: out.ms,
+        stdout: out.stdout,
+        stderr,
     }
-    match cmd.output() {
-        Ok(out) => CmdRun {
-            ok: out.status.success(),
-            exit_code: out.status.code().unwrap_or(-1),
-            ms: started.elapsed().as_millis() as u64,
-            stdout: redact_secrets(&String::from_utf8_lossy(&out.stdout))
-                .trim()
-                .to_string(),
-            stderr: redact_secrets(&String::from_utf8_lossy(&out.stderr))
-                .trim()
-                .to_string(),
-        },
-        Err(err) => CmdRun {
-            ok: false,
-            exit_code: -1,
-            ms: started.elapsed().as_millis() as u64,
-            stdout: String::new(),
-            stderr: err.to_string(),
-        },
-    }
+}
+
+fn run_step_cmd(program: &Path, args: &[String], cwd: &Path) -> CmdRun {
+    run_step_cmd_timeout(program, args, cwd, verify_step_timeout_ms())
 }
 
 fn resolve_node_exe() -> PathBuf {
@@ -251,15 +242,36 @@ fn parse_tsc_diagnostics(output: &str) -> Vec<TscDiagnostic> {
 }
 
 fn collect_changed_files(repo: &Path) -> Vec<String> {
-    if !repo.join(".git").exists() {
+    let Some(git_root) = find_git_root(repo) else {
         return Vec::new();
-    }
-    run_git(repo, &["status", "--porcelain"])
+    };
+    let repo_canon = fs::canonicalize(repo).unwrap_or_else(|_| repo.to_path_buf());
+    let sub_prefix = repo_canon
+        .strip_prefix(&git_root)
+        .ok()
+        .map(normalize_rel_path)
+        .filter(|s| !s.is_empty());
+
+    run_git(repo, &["status", "--porcelain", "--", "."])
         .map(|raw| {
             raw.lines()
                 .filter(|line| line.len() >= 4)
-                .map(|line| line[3..].trim().trim_matches('"').replace('\\', "/"))
-                .filter(|rel| repo.join(rel).is_file())
+                .filter_map(|line| {
+                    let raw_path = line[3..].trim().trim_matches('"').replace('\\', "/");
+                    let path_after_rename = raw_path
+                        .rsplit_once(" -> ")
+                        .map(|(_, dst)| dst.trim().trim_matches('"'))
+                        .unwrap_or(&raw_path);
+                    let rel = if let Some(ref pfx) = sub_prefix {
+                        path_after_rename
+                            .strip_prefix(&format!("{pfx}/"))
+                            .unwrap_or(path_after_rename)
+                            .to_string()
+                    } else {
+                        path_after_rename.to_string()
+                    };
+                    repo.join(&rel).is_file().then_some(rel)
+                })
                 .collect()
         })
         .unwrap_or_default()
@@ -364,13 +376,98 @@ fn run_python_verify(
     }
 }
 
+fn read_cargo_package_name(cargo_toml: &Path) -> Option<String> {
+    let raw = fs::read_to_string(cargo_toml).ok()?;
+    let mut in_package = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            in_package = trimmed == "[package]";
+            continue;
+        }
+        if in_package
+            && let Some(rest) = trimmed.strip_prefix("name")
+            && let Some((_, val)) = rest.split_once('=')
+        {
+            let name = val.trim().trim_matches('"').trim_matches('\'');
+            if !name.is_empty() {
+                return Some(name.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn infer_rust_crates(repo: &Path, files: &[String]) -> Vec<String> {
+    let mut crates = BTreeSet::new();
+    for rel in files {
+        let norm = rel.replace('\\', "/");
+        let abs = repo.join(&norm);
+        let start = if abs.is_dir() {
+            abs.as_path()
+        } else {
+            abs.parent().unwrap_or(repo)
+        };
+        for anc in start.ancestors() {
+            if !anc.starts_with(repo) {
+                break;
+            }
+            let manifest = anc.join("Cargo.toml");
+            if manifest.is_file() {
+                if let Some(pkg) = read_cargo_package_name(&manifest) {
+                    crates.insert(pkg);
+                }
+                break;
+            }
+            if anc == repo {
+                break;
+            }
+        }
+    }
+    crates.into_iter().collect()
+}
+
 fn run_rust_verify(
     repo: &Path,
     opts: &VerifyOptions,
+    target_files: &[String],
     degraded_for_ram: bool,
     steps: &mut Vec<VerifyStepResult>,
 ) {
     let cargo_bin = resolve_cargo_exe();
+    let step_timeout = verify_step_timeout_ms();
+
+    // Separate crate names vs test filters in `opts.tests` (e.g. `exo-core`, `pkg:exo-code`, or `utf8`)
+    let mut scoped_crates: BTreeSet<String> =
+        infer_rust_crates(repo, target_files).into_iter().collect();
+    let mut test_filters: Vec<String> = Vec::new();
+    for item in &opts.tests {
+        let clean = item.trim();
+        if clean.is_empty() {
+            continue;
+        }
+        if let Some(pkg) = clean
+            .strip_prefix("pkg:")
+            .or_else(|| clean.strip_prefix("-p:"))
+        {
+            let p = pkg.trim();
+            if !p.is_empty() {
+                scoped_crates.insert(p.to_string());
+            }
+        } else if repo.join("crates").join(clean).join("Cargo.toml").is_file() {
+            scoped_crates.insert(clean.to_string());
+        } else {
+            test_filters.push(clean.to_string());
+        }
+    }
+    if let Some(ref expr) = opts.target_expr {
+        let clean = expr.trim();
+        if !clean.is_empty() {
+            test_filters.push(clean.to_string());
+        }
+    }
+    let crate_list: Vec<String> = scoped_crates.into_iter().collect();
+
     if !opts.skip_format {
         let args = if opts.fix {
             vec!["fmt".to_string(), "--all".to_string()]
@@ -382,7 +479,7 @@ fn run_rust_verify(
                 "--check".to_string(),
             ]
         };
-        let r = run_step_cmd(&cargo_bin, &args, repo);
+        let r = run_step_cmd_timeout(&cargo_bin, &args, repo, step_timeout.min(30_000));
         steps.push(VerifyStepResult {
             step: "cargo-fmt".to_string(),
             ok: r.ok,
@@ -402,15 +499,22 @@ fn run_rust_verify(
         });
     }
     if !opts.skip_lint && !degraded_for_ram {
-        let args = vec![
-            "clippy".to_string(),
-            "--workspace".to_string(),
+        let mut args = vec!["clippy".to_string()];
+        if crate_list.is_empty() {
+            args.push("--workspace".to_string());
+        } else {
+            for c in &crate_list {
+                args.push("-p".to_string());
+                args.push(c.clone());
+            }
+        }
+        args.extend([
             "--all-targets".to_string(),
             "--".to_string(),
             "-D".to_string(),
             "warnings".to_string(),
-        ];
-        let r = run_step_cmd(&cargo_bin, &args, repo);
+        ]);
+        let r = run_step_cmd_timeout(&cargo_bin, &args, repo, step_timeout);
         steps.push(VerifyStepResult {
             step: "cargo-clippy".to_string(),
             ok: r.ok,
@@ -419,14 +523,36 @@ fn run_rust_verify(
             files_checked: None,
             error_count: None,
             diagnostics: None,
-            suites: None,
+            suites: (!crate_list.is_empty()).then(|| crate_list.clone()),
             summary: None,
             detail: (!r.ok).then(|| r.stderr.chars().take(1200).collect()),
         });
     }
-    if (opts.auto_tests || !opts.tests.is_empty()) && !degraded_for_ram {
-        let args = vec!["test".to_string(), "--workspace".to_string()];
-        let r = run_step_cmd(&cargo_bin, &args, repo);
+    if (opts.auto_tests || !opts.tests.is_empty() || opts.target_expr.is_some())
+        && !degraded_for_ram
+    {
+        let mut args = vec!["test".to_string()];
+        if crate_list.is_empty() {
+            args.push("--workspace".to_string());
+        } else {
+            for c in &crate_list {
+                args.push("-p".to_string());
+                args.push(c.clone());
+            }
+        }
+        if let Some(first_filter) = test_filters.first() {
+            args.push(first_filter.clone());
+        }
+        let r = run_step_cmd_timeout(&cargo_bin, &args, repo, step_timeout);
+        let detail_raw = if r.stdout.is_empty() {
+            r.stderr.clone()
+        } else if r.stderr.is_empty() {
+            r.stdout.clone()
+        } else {
+            format!("{}\n{}", r.stdout, r.stderr)
+        };
+        let mut applied_suites = crate_list;
+        applied_suites.extend(test_filters);
         steps.push(VerifyStepResult {
             step: "cargo-test".to_string(),
             ok: r.ok,
@@ -435,9 +561,9 @@ fn run_rust_verify(
             files_checked: None,
             error_count: None,
             diagnostics: None,
-            suites: None,
+            suites: (!applied_suites.is_empty()).then_some(applied_suites),
             summary: None,
-            detail: (!r.ok).then(|| r.stdout.chars().take(1200).collect()),
+            detail: (!r.ok).then(|| detail_raw.chars().take(1200).collect()),
         });
     }
 }
@@ -663,7 +789,7 @@ pub fn run_verify_pipeline(workspace: &Workspace, opts: &VerifyOptions) -> Verif
     }
 
     let degraded_for_ram = ram.mode == RamAdmissionMode::DegradeLightweight;
-    let is_git = repo.join(".git").exists();
+    let is_git = find_git_root(repo).is_some();
     let git_bin = Path::new("git");
 
     let target_files: Vec<String> = if !opts.files.is_empty() {
@@ -730,7 +856,7 @@ pub fn run_verify_pipeline(workspace: &Workspace, opts: &VerifyOptions) -> Verif
     if workspace.kind.starts_with("python") || repo.join("pyproject.toml").is_file() {
         run_python_verify(workspace, repo, opts, degraded_for_ram, &mut steps);
     } else if workspace.kind.starts_with("rust") || repo.join("Cargo.toml").is_file() {
-        run_rust_verify(repo, opts, degraded_for_ram, &mut steps);
+        run_rust_verify(repo, opts, &target_files, degraded_for_ram, &mut steps);
     } else {
         let node_bin = resolve_node_exe();
         let code_files: Vec<String> = target_files

@@ -120,13 +120,21 @@ pub fn compiled_macros_path(paths: &ControlPaths) -> PathBuf {
     paths.memory_dir.join("compiled-macros.json")
 }
 
+fn is_homogeneous_steps(steps: &[String]) -> bool {
+    steps.len() < 2 || steps.iter().all(|s| s == &steps[0])
+}
+
 pub fn load_compiled_macros(paths: &ControlPaths) -> Result<Vec<CompiledMacro>> {
     let p = compiled_macros_path(paths);
     if !p.exists() {
         return Ok(Vec::new());
     }
     let raw = fs::read_to_string(&p)?;
-    Ok(serde_json::from_str(&raw).unwrap_or_default())
+    let parsed: Vec<CompiledMacro> = serde_json::from_str(&raw).unwrap_or_default();
+    Ok(parsed
+        .into_iter()
+        .filter(|m| !is_homogeneous_steps(&m.steps))
+        .collect())
 }
 
 fn save_compiled_macros(paths: &ControlPaths, macros: &[CompiledMacro]) -> Result<()> {
@@ -152,6 +160,11 @@ pub fn upsert_compiled_macro(
     steps: &[String],
     occurrences: u32,
 ) -> Result<CompiledMacro> {
+    if is_homogeneous_steps(steps) {
+        return Err(crate::ExoError::InvalidInput(
+            "Skipping trivial single-tool homogeneous macro sequence".to_string(),
+        ));
+    }
     let mut list = load_compiled_macros(paths)?;
     let now = Utc::now().to_rfc3339();
     let id = macro_id_for_sequence(ws, steps);
@@ -305,7 +318,7 @@ impl MicroReflector {
             }
             let slice = &streak[(len - win)..len];
             // Only promote true multi-tool workflows (skip homogeneous single-tool polling loops)
-            if slice.iter().all(|s| s == &slice[0]) {
+            if is_homogeneous_steps(slice) {
                 continue;
             }
             let seq_key = slice.join("->");
@@ -782,6 +795,21 @@ mod tests {
         }
         let capped = load_compiled_macros(&paths).expect("capped");
         assert_eq!(capped.len(), MAX_COMPILED_MACROS);
+
+        // 4. Homogeneous single-tool polling loops are rejected and filtered out on load
+        assert!(
+            upsert_compiled_macro(
+                &paths,
+                "engine",
+                &[
+                    "tca_3d_studio".to_string(),
+                    "tca_3d_studio".to_string(),
+                    "tca_3d_studio".to_string()
+                ],
+                4
+            )
+            .is_err()
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

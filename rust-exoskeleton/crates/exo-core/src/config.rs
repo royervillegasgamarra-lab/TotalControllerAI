@@ -147,7 +147,26 @@ pub fn find_tool_binary(env_keys: &[&str], bin_names: &[&str]) -> Option<PathBuf
     if let Ok(root) = env::var("TOTALCONTROLLER_ROOT")
         && !root.trim().is_empty()
     {
-        tool_roots.push(PathBuf::from(root.trim()).join("tools"));
+        let root_path = PathBuf::from(root.trim());
+        tool_roots.push(root_path.join("tools"));
+        tool_roots.push(
+            root_path
+                .join("rust-exoskeleton")
+                .join(".cargo")
+                .join("tools"),
+        );
+        tool_roots.push(root_path.join("bin"));
+    } else {
+        let paths = ControlPaths::from_env();
+        tool_roots.push(paths.control_root.join("tools"));
+        tool_roots.push(
+            paths
+                .control_root
+                .join("rust-exoskeleton")
+                .join(".cargo")
+                .join("tools"),
+        );
+        tool_roots.push(paths.bin_dir);
     }
     for root_dir in tool_roots {
         if !root_dir.is_dir() {

@@ -178,6 +178,8 @@ pub struct Studio3dReport {
     pub rollback_preserved: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inline_mime_type: Option<String>,
     #[serde(skip)]
     pub inline_png_base64: Option<String>,
 }
@@ -207,7 +209,7 @@ fn encode_base64_png(input: &[u8]) -> String {
     out
 }
 
-/// Auto-discovers installed Blender binary across env vars, Program Files, and `PATH`.
+/// Auto-discovers installed Blender binary across env vars, OS install paths, and `PATH`.
 pub fn discover_blender_exe() -> Option<PathBuf> {
     for env_key in ["TOTALCONTROLLER_BLENDER_BIN", "BLENDER_BIN"] {
         if let Ok(val) = std::env::var(env_key) {
@@ -217,25 +219,50 @@ pub fn discover_blender_exe() -> Option<PathBuf> {
             }
         }
     }
-    let pf = Path::new(r"C:\Program Files\Blender Foundation");
-    if pf.is_dir()
-        && let Ok(entries) = fs::read_dir(pf)
+    #[cfg(windows)]
     {
-        let mut candidates: Vec<PathBuf> = entries
-            .flatten()
-            .map(|e| e.path().join("blender.exe"))
-            .filter(|p| p.is_file())
-            .collect();
-        candidates.sort();
-        if let Some(latest) = candidates.pop() {
-            return Some(latest);
+        let pf = Path::new(r"C:\Program Files\Blender Foundation");
+        if pf.is_dir()
+            && let Ok(entries) = fs::read_dir(pf)
+        {
+            let mut candidates: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path().join("blender.exe"))
+                .filter(|p| p.is_file())
+                .collect();
+            candidates.sort();
+            if let Some(latest) = candidates.pop() {
+                return Some(latest);
+            }
         }
     }
+    #[cfg(not(windows))]
+    {
+        for candidate in [
+            "/usr/bin/blender",
+            "/usr/local/bin/blender",
+            "/snap/bin/blender",
+            "/opt/blender/blender",
+            "/Applications/Blender.app/Contents/MacOS/Blender",
+        ] {
+            let p = PathBuf::from(candidate);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    let bin_names: &[&str] = if cfg!(windows) {
+        &["blender.exe", "blender"]
+    } else {
+        &["blender"]
+    };
     if let Ok(path_env) = std::env::var("PATH") {
         for dir in std::env::split_paths(&path_env) {
-            let exe = dir.join("blender.exe");
-            if exe.is_file() {
-                return Some(exe);
+            for bin_name in bin_names {
+                let exe = dir.join(bin_name);
+                if exe.is_file() {
+                    return Some(exe);
+                }
             }
         }
     }
@@ -1100,7 +1127,7 @@ try:
         bpy.ops.wm.save_as_mainfile(filepath=out_blend)
 
     export_path = CFG.get("exportPath")
-    if mode == "export" and export_path:
+    if export_path and mode in ("export", "sculpt"):
         os.makedirs(os.path.dirname(os.path.abspath(export_path)), exist_ok=True)
         ext = os.path.splitext(export_path)[1].lower()
         if ext in (".glb", ".gltf"):
@@ -1137,12 +1164,21 @@ with open(CFG["resultJson"], "w", encoding="utf-8") as out_f:
     json.dump(result, out_f)
 "#;
 
-fn try_live_blender_socket(
-    script: &str,
-    out_blend: Option<&str>,
-    stage: &str,
+struct LiveSocketRequest<'a> {
+    script: &'a str,
+    base_blend: Option<&'a str>,
+    out_blend: Option<&'a str>,
+    export_path: Option<&'a str>,
+    reference_image: Option<&'a str>,
+    reference_view: &'a str,
+    stage: &'a str,
     render_views: bool,
     view_size: u32,
+    timeout_ms: u64,
+}
+
+fn try_live_blender_socket(
+    req: &LiveSocketRequest<'_>,
     started: Instant,
 ) -> Option<Studio3dReport> {
     let port: u16 = std::env::var("TCA_BLENDER_PORT")
@@ -1151,14 +1187,25 @@ fn try_live_blender_socket(
         .unwrap_or(9876);
     let addr: SocketAddr = ([127, 0, 0, 1], port).into();
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(450)).ok()?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let read_timeout_ms = if req.timeout_ms == 0 {
+        30_000
+    } else {
+        req.timeout_ms.clamp(5_000, 120_000)
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(read_timeout_ms)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
     let payload = serde_json::json!({
-        "script": script,
-        "outBlend": out_blend,
-        "orbitSheet": render_views,
-        "viewSize": view_size.clamp(256, 512),
+        "script": req.script,
+        "baseBlend": req.base_blend,
+        "outBlend": req.out_blend,
+        "exportPath": req.export_path,
+        "referenceImage": req.reference_image,
+        "referenceView": req.reference_view.to_ascii_lowercase(),
+        "orbitSheet": req.render_views,
+        "viewSize": req.view_size.clamp(256, 512),
+        "imageFormat": "JPEG",
+        "jpegQuality": 82,
     });
     let wire = format!("{}\n", serde_json::to_string(&payload).ok()?);
     stream.write_all(wire.as_bytes()).ok()?;
@@ -1173,6 +1220,10 @@ fn try_live_blender_socket(
         .get("meshOracle")
         .filter(|v| !v.is_null())
         .and_then(|v| serde_json::from_value(v.clone()).ok());
+    let silhouette_oracle: Option<SilhouetteOracleReport> = parsed
+        .get("silhouetteOracle")
+        .filter(|v| !v.is_null())
+        .and_then(|v| serde_json::from_value(v.clone()).ok());
     let blender_version = parsed
         .get("blenderVersion")
         .and_then(Value::as_str)
@@ -1182,10 +1233,19 @@ fn try_live_blender_socket(
         .and_then(Value::as_str)
         .map(ToString::to_string);
     let inline_png_base64 = parsed
-        .get("inlinePngBase64")
+        .get("inlineImageBase64")
+        .or_else(|| parsed.get("inlinePngBase64"))
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
+    let inline_mime_type = inline_png_base64.as_ref().map(|_| {
+        parsed
+            .get("inlineMimeType")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("image/png")
+            .to_string()
+    });
     let contact_sheet_bytes = parsed
         .get("contactSheetBytes")
         .and_then(Value::as_u64)
@@ -1195,26 +1255,37 @@ fn try_live_blender_socket(
         .and_then(Value::as_str)
         .map(ToString::to_string)
         .unwrap_or_else(|| "live-viewport".to_string());
+    let export_path = parsed
+        .get("exportPath")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| {
+            ok.then(|| req.export_path.map(ToString::to_string))
+                .flatten()
+        });
 
-    let critique_checklist = build_critique_checklist(stage, mesh_oracle.as_ref(), None);
+    let critique_checklist =
+        build_critique_checklist(req.stage, mesh_oracle.as_ref(), silhouette_oracle.as_ref());
     Some(Studio3dReport {
         ok,
         mode: "live".to_string(),
-        stage: stage.to_string(),
+        stage: req.stage.to_string(),
         blender_bin: format!("live-socket://127.0.0.1:{port}"),
         blender_version,
         elapsed_ms: started.elapsed().as_millis() as u64,
-        blend_path: out_blend.map(ToString::to_string),
-        export_path: None,
+        blend_path: req.out_blend.map(ToString::to_string),
+        export_path,
         contact_sheet_path: None,
         contact_sheet_bytes,
         contact_sheet_layout: Some(layout),
         mesh_oracle,
-        silhouette_oracle: None,
+        silhouette_oracle,
         dsl_guide: None,
         critique_checklist,
         rollback_preserved: false,
         error,
+        inline_mime_type,
         inline_png_base64,
     })
 }
@@ -1247,6 +1318,7 @@ pub fn run_studio_3d(workspace: &Workspace, opts: &Studio3dOptions) -> Result<St
             ],
             rollback_preserved: false,
             error: None,
+            inline_mime_type: None,
             inline_png_base64: None,
         });
     }
@@ -1259,8 +1331,26 @@ pub fn run_studio_3d(workspace: &Workspace, opts: &Studio3dOptions) -> Result<St
 
     let repo = Path::new(&workspace.path);
 
-    // Live Socket Fast-Path (< 150 ms directly inside open Blender viewport!)
+    // Live Socket Fast-Path (< 400 ms directly inside open Blender viewport with full DSL/IoU/export parity!)
     if opts.mode == Studio3dMode::Live {
+        let base_blend_str = match opts
+            .base_blend
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => {
+                let p = resolve_ws_file(repo, raw)?;
+                if !p.is_file() {
+                    return Err(ExoError::NotFound(format!(
+                        "Base .blend file not found: {}",
+                        p.display()
+                    )));
+                }
+                Some(strip_win_verbatim(&p))
+            }
+            None => None,
+        };
         let out_blend_str = opts
             .out_blend
             .as_deref()
@@ -1269,14 +1359,45 @@ pub fn run_studio_3d(workspace: &Workspace, opts: &Studio3dOptions) -> Result<St
             .map(|raw| resolve_ws_file(repo, raw))
             .transpose()?
             .map(|p| strip_win_verbatim(&p));
-        if let Some(live_report) = try_live_blender_socket(
-            opts.script.as_deref().unwrap_or(""),
-            out_blend_str.as_deref(),
-            &opts.stage,
-            opts.render_views,
-            opts.view_size,
-            started,
-        ) {
+        let export_path_str = opts
+            .export_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|raw| resolve_ws_file(repo, raw))
+            .transpose()?
+            .map(|p| strip_win_verbatim(&p));
+        let ref_img_str = match opts
+            .reference_image
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => {
+                let p = resolve_ws_file(repo, raw)?;
+                if !p.is_file() {
+                    return Err(ExoError::NotFound(format!(
+                        "Reference image not found: {}",
+                        p.display()
+                    )));
+                }
+                Some(strip_win_verbatim(&p))
+            }
+            None => None,
+        };
+        let live_req = LiveSocketRequest {
+            script: opts.script.as_deref().unwrap_or(""),
+            base_blend: base_blend_str.as_deref(),
+            out_blend: out_blend_str.as_deref(),
+            export_path: export_path_str.as_deref(),
+            reference_image: ref_img_str.as_deref(),
+            reference_view: &opts.reference_view,
+            stage: &opts.stage,
+            render_views: opts.render_views,
+            view_size: opts.view_size,
+            timeout_ms: opts.timeout_ms,
+        };
+        if let Some(live_report) = try_live_blender_socket(&live_req, started) {
             return Ok(live_report);
         }
         // Seamless fallback to headless `--background` sculpt if Blender Live addon isn't open
@@ -1323,9 +1444,10 @@ pub fn run_studio_3d(workspace: &Workspace, opts: &Studio3dOptions) -> Result<St
         let out_glb_str = strip_win_verbatim(&out_glb);
         let ref_str = strip_win_verbatim(&ref_abs);
 
-        // Call user-configured Image-to-3D API via curl.exe (built into Windows 10/11)
+        // Call user-configured Image-to-3D API via OS curl (`curl.exe` on Windows, `curl` on Unix)
+        let curl_bin = if cfg!(windows) { "curl.exe" } else { "curl" };
         let run = run_cmd_with_timeout(
-            Path::new("curl.exe"),
+            Path::new(curl_bin),
             &[
                 "-fsSL".to_string(),
                 "-X".to_string(),
@@ -1584,6 +1706,7 @@ pub fn run_studio_3d(workspace: &Workspace, opts: &Studio3dOptions) -> Result<St
         critique_checklist,
         rollback_preserved,
         error,
+        inline_mime_type: inline_png_base64.as_ref().map(|_| "image/png".to_string()),
         inline_png_base64,
     })
 }

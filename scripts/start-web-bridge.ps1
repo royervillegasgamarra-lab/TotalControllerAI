@@ -6,10 +6,12 @@
 #>
 param(
   [int]$Port = 3847,
-  [switch]$AllowWrite
+  [switch]$AllowWrite,
+  [switch]$FullPower
 )
 
 $ErrorActionPreference = "Stop"
+if ($FullPower) { $AllowWrite = $true }
 $Root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $ServerJs = Join-Path $Root "integrations\mcp-http-server.mjs"
 $CfExe = Join-Path $Root "bin\cloudflared.exe"

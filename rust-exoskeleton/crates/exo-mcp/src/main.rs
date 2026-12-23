@@ -41,7 +41,7 @@ use exo_core::workspaces::{
 use exo_desktop::actions::{DesktopAction, DesktopMode, dispatch_action_with_governance};
 use exo_desktop::browser::{BrowserOptions, run_cdp_browser};
 use exo_desktop::capture::{CaptureOptions, capture_screen_with_options, parse_roi_csv};
-use exo_desktop::dpi_win32::list_windows;
+use exo_desktop::dpi_win32::{list_monitors, list_windows};
 use exo_desktop::killswitch::KillSwitch;
 use exo_desktop::ocr::observe_screen_ocr;
 use exo_desktop::uia::inspect_window_uia;
@@ -345,6 +345,40 @@ fn parse_mcp_desktop_action(args: &Value) -> exo_core::Result<DesktopAction> {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string(),
+        }),
+        "clipboard-read" => Ok(DesktopAction::ClipboardRead),
+        "clipboard-write" => Ok(DesktopAction::ClipboardWrite {
+            text: args
+                .get("value")
+                .or_else(|| args.get("text"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+        }),
+        "paste-text" => Ok(DesktopAction::PasteText {
+            text: args
+                .get("value")
+                .or_else(|| args.get("text"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+        }),
+        "window-manage" => Ok(DesktopAction::WindowManage {
+            title: args
+                .get("title")
+                .and_then(Value::as_str)
+                .map(ToString::to_string),
+            op: args
+                .get("windowOp")
+                .or_else(|| args.get("value"))
+                .and_then(Value::as_str)
+                .unwrap_or("restore")
+                .to_string(),
+            x: args.get("x").and_then(Value::as_i64).map(|v| v as i32),
+            y: args.get("y").and_then(Value::as_i64).map(|v| v as i32),
+            w: args.get("w").and_then(Value::as_i64).map(|v| v as i32),
+            h: args.get("h").and_then(Value::as_i64).map(|v| v as i32),
+            normalized,
         }),
         "sweep-capture" => Ok(DesktopAction::SweepCapture {
             x: args.get("x").and_then(Value::as_i64).map(|v| v as i32),
@@ -962,7 +996,17 @@ pub(crate) fn handle_mcp_tool_call(
                     let ms = t0.elapsed().as_millis() as u64;
                     Ok(json!({ "observeMs": ms, "count": wins.len(), "windows": wins }))
                 }
+                "monitors" => {
+                    let t0 = Instant::now();
+                    let mons = list_monitors();
+                    let ms = t0.elapsed().as_millis() as u64;
+                    Ok(json!({ "observeMs": ms, "count": mons.len(), "monitors": mons }))
+                }
                 "capture" => {
+                    let monitor = args
+                        .get("monitor")
+                        .and_then(Value::as_u64)
+                        .map(|v| v as usize);
                     let roi = match args.get("roi").and_then(Value::as_str) {
                         Some(r) if !r.trim().is_empty() => Some(parse_roi_csv(r)?),
                         _ => None,
@@ -989,6 +1033,7 @@ pub(crate) fn handle_mcp_tool_call(
                         paths,
                         &CaptureOptions {
                             window_title: title,
+                            monitor,
                             custom_path: None,
                             prev_hash,
                             roi,
@@ -1093,6 +1138,7 @@ pub(crate) fn handle_mcp_tool_call(
                     paths,
                     &CaptureOptions {
                         window_title: None,
+                        monitor: None,
                         custom_path: None,
                         prev_hash: None,
                         roi: None,
@@ -1295,9 +1341,10 @@ pub(crate) fn handle_mcp_tool_call(
             if let Some(ref b64) = rep.inline_png_base64
                 && let Some(obj) = out.as_object_mut()
             {
+                let mime = rep.inline_mime_type.as_deref().unwrap_or("image/png");
                 obj.insert(
                     "__exoInlineImage".to_string(),
-                    json!({ "data": b64, "mimeType": "image/png" }),
+                    json!({ "data": b64, "mimeType": mime }),
                 );
             }
             Ok(out)
@@ -1794,6 +1841,7 @@ fn dispatch_screen(
                 paths,
                 &CaptureOptions {
                     window_title: window,
+                    monitor: flags.get("monitor").and_then(|v| v.parse::<usize>().ok()),
                     custom_path: out_path,
                     prev_hash,
                     roi,
@@ -2235,6 +2283,17 @@ mod tests {
             init_reply["result"]["serverInfo"]["name"],
             "totalcontrollerai"
         );
+        let init_latest = process_mcp_message(
+            &paths,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "initialize",
+                "params": { "protocolVersion": "2025-11-25" }
+            }),
+        )
+        .expect("initialize 2025-11-25");
+        assert_eq!(init_latest["result"]["protocolVersion"], "2025-11-25");
 
         // 2. Notification produces NO reply
         assert!(

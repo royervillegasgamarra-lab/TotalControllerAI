@@ -20,7 +20,10 @@ use xcap::image::{ColorType, ImageEncoder};
 
 use crate::actions::parse_hotkey_tokens;
 use crate::capture::{CaptureOptions, CaptureReport, capture_screen_with_options};
-use crate::dpi_win32::{WindowBounds, WindowInfo, find_window, virtual_screen_bounds};
+use crate::dpi_win32::{
+    VirtualScreen, WindowBounds, WindowInfo, find_window, record_capture_surface,
+    virtual_screen_bounds,
+};
 use crate::killswitch::KillSwitch;
 use crate::ocr::{OcrObserveReport, capture_surface_for_ocr, store_ocr_targets};
 use crate::platform::{PlatformBackend, parse_atspi_nodes_json, parse_tesseract_tsv};
@@ -479,8 +482,14 @@ fn linux_run_ocr(window_title: Option<&str>, limit: usize) -> Result<OcrObserveR
     }
 
     let tsv = String::from_utf8_lossy(&output.stdout);
-    let vs = virtual_screen_bounds();
-    let all_targets = parse_tesseract_tsv(&tsv, origin_x, origin_y, vs);
+    let surface = VirtualScreen {
+        x: origin_x,
+        y: origin_y,
+        w: img.width().max(1) as i32,
+        h: img.height().max(1) as i32,
+    };
+    record_capture_surface(surface);
+    let all_targets = parse_tesseract_tsv(&tsv, origin_x, origin_y, surface);
     store_ocr_targets(&source, all_targets.clone());
 
     let cap = limit.clamp(1, 200);

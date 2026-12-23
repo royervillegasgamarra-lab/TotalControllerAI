@@ -77,7 +77,7 @@ function isBlockedInReadOnly(toolName, toolArgs = {}) {
   if (WRITE_ONLY_TOOLS.has(toolName)) return true;
   if (toolName === "tca_solve") {
     const mode = String(toolArgs?.mode || "tournament").toLowerCase();
-    return mode === "tournament";
+    return mode !== "ideate" && mode !== "blueprint";
   }
   if (toolName === "tca_code_verify") {
     const profile = String(toolArgs?.profile || "standard").toLowerCase();
@@ -85,7 +85,7 @@ function isBlockedInReadOnly(toolName, toolArgs = {}) {
   }
   if (toolName === "tca_checkpoint") {
     const action = String(toolArgs?.action || "list").toLowerCase();
-    return action === "restore";
+    return action !== "list";
   }
   if (toolName === "tca_screen_act") {
     const mode = String(toolArgs?.mode || "dry-run").toLowerCase();
@@ -292,11 +292,11 @@ async function buildWebInjectionPrompt(ws) {
   const toolNames = visibleTools.map((t) => `- ${t.name}: ${t.description.slice(0, 110)}`).join("\n");
 
   return [
-    `[TOTALCONTROLLERAI v1.0 · SYSTEM-2 BRIDGE (${ALLOW_WRITE ? "FULL" : "READ-ONLY"})]`,
+    `[TOTALCONTROLLERAI v${initInfo?.serverInfo?.version || "3.1.0"} · SYSTEM-2 BRIDGE (${ALLOW_WRITE ? "FULL" : "READ-ONLY"})]`,
     `Active workspace: ${ws}`,
     `You are coupled to my local Rust System-2 engine (TotalControllerAI).`,
     `When you need to inspect code, search, localize, verify, or observe my PC, emit a fenced block with language \`tca-call\` containing strictly valid JSON:`,
-    "```tca-call\n{\"tool\":\"exo_code_localize\",\"args\":{\"ws\":\"" + ws + "\",\"query\":\"<symbol_or_file>\"}}\n```",
+    "```tca-call\n{\"tool\":\"tca_code_localize\",\"args\":{\"ws\":\"" + ws + "\",\"query\":\"<symbol_or_file>\"}}\n```",
     `Available tools (${visibleTools.length}):\n${toolNames}`,
     `Live tca_orient(${ws}) snapshot:\n${orient.rawText}`,
   ].join("\n\n");
@@ -477,7 +477,9 @@ server.listen(PORT, HOST, () => {
       {
         ok: true,
         service: "TotalControllerAI-http-mcp",
-        mode: ALLOW_WRITE ? "allow-write (all 15 tools)" : "read-only (safe default; add --allow-write for mutations)",
+        mode: ALLOW_WRITE
+          ? `allow-write (all ${allTools.length} tools)`
+          : "read-only (safe default; add --allow-write for full local power)",
         listen: `http://${HOST}:${PORT}`,
         mcpUrlBearer: `http://${HOST}:${PORT}/mcp`,
         mcpUrlSecretPath: `http://${HOST}:${PORT}/mcp/${SESSION_TOKEN}`,

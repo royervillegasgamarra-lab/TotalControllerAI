@@ -45,6 +45,9 @@ pub struct SearchMatch {
 pub struct SearchReport {
     pub engine: String,
     pub pattern: String,
+    pub regex_supported: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
     pub total_matches: usize,
     pub truncated: bool,
     pub matches: Vec<SearchMatch>,
@@ -181,6 +184,37 @@ fn simple_glob_matches(file_name: &str, rel_path: &str, glob_pattern: &str) -> b
     true
 }
 
+/// Detects common regex metacharacters/escapes that the literal/`|` native fallback cannot evaluate.
+pub fn pattern_has_regex_syntax(pattern: &str) -> bool {
+    const ESCAPES: &[&str] = &[
+        "\\s", "\\S", "\\d", "\\D", "\\w", "\\W", "\\b", "\\B", "\\.", "\\(", "\\)", "\\[", "\\]",
+        "\\{", "\\}", "\\+", "\\*", "\\?",
+    ];
+    if ESCAPES.iter().any(|e| pattern.contains(e)) {
+        return true;
+    }
+    if pattern.contains(".*")
+        || pattern.contains(".+")
+        || pattern.contains("(?")
+        || pattern.starts_with('^')
+        || pattern.ends_with('$')
+    {
+        return true;
+    }
+    let bytes = pattern.as_bytes();
+    for i in 0..bytes.len() {
+        if bytes[i] == b'['
+            && let Some(close_rel) = pattern[i + 1..].find(']')
+            && close_rel > 0
+            && (pattern[i + 1..i + 1 + close_rel].contains('-')
+                || pattern[i + 1..i + 1 + close_rel].starts_with('^'))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn line_matches_query(line: &str, query: &str, case_insensitive: bool) -> bool {
     let alts: Vec<&str> = query.split('|').filter(|s| !s.is_empty()).collect();
     if alts.is_empty() {
@@ -286,9 +320,15 @@ pub fn code_search_native_rust(
         }
     }
 
+    let warning = pattern_has_regex_syntax(query).then(|| {
+        "Native Rust fallback supports literal substrings and '|' alternation only (regex metacharacters are matched literally). Install ripgrep ('rg') in PATH or TOTALCONTROLLER_RG_BIN for full regex search.".to_string()
+    });
+
     Ok(SearchReport {
         engine: "tca-native-rust-search".to_string(),
         pattern: query.to_string(),
+        regex_supported: false,
+        warning,
         total_matches,
         truncated: total_matches > matches.len(),
         matches,
@@ -425,6 +465,8 @@ pub fn code_search(
     Ok(SearchReport {
         engine: "ripgrep".to_string(),
         pattern: query.to_string(),
+        regex_supported: true,
+        warning: None,
         total_matches,
         truncated: total_matches > matches.len(),
         matches,
@@ -722,4 +764,20 @@ pub fn query_codebase_memory(
         indexed_sha,
         data: parsed,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_regex_metacharacters_without_flagging_plain_alternation() {
+        assert!(pattern_has_regex_syntax(r"unsafe\s*\{"));
+        assert!(pattern_has_regex_syntax(r"fn\s+foo"));
+        assert!(pattern_has_regex_syntax("^pub fn"));
+        assert!(pattern_has_regex_syntax("foo.*bar"));
+        assert!(pattern_has_regex_syntax("[a-z]+"));
+        assert!(!pattern_has_regex_syntax("run_governed_command"));
+        assert!(!pattern_has_regex_syntax("unwrap()|panic!|TODO|FIXME"));
+    }
 }

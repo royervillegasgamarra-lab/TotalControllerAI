@@ -19,7 +19,7 @@ use xcap::{Monitor, Window};
 
 use crate::dpi_win32::init_dpi_awareness;
 #[cfg(windows)]
-use crate::dpi_win32::{normalize_coord, virtual_screen_bounds};
+use crate::dpi_win32::{VirtualScreen, normalize_coord, record_capture_surface};
 
 pub const OCR_SNAPSHOT_TTL_MS: u64 = 60_000;
 
@@ -191,7 +191,13 @@ pub(crate) fn observe_screen_ocr_win32(
     let lines = res
         .Lines()
         .map_err(|e| ExoError::InvalidInput(format!("WinRT OcrResult.Lines failed: {e}")))?;
-    let vs = virtual_screen_bounds();
+    let surface = VirtualScreen {
+        x: origin_x,
+        y: origin_y,
+        w: orig_w as i32,
+        h: orig_h as i32,
+    };
+    record_capture_surface(surface);
     let mut all_targets = Vec::with_capacity(lines.Size().unwrap_or(0) as usize);
 
     for line in lines {
@@ -252,8 +258,8 @@ pub(crate) fn observe_screen_ocr_win32(
             h: bh,
             center_x: cx,
             center_y: cy,
-            norm_x: normalize_coord(cx, vs.x, vs.w),
-            norm_y: normalize_coord(cy, vs.y, vs.h),
+            norm_x: normalize_coord(cx, surface.x, surface.w),
+            norm_y: normalize_coord(cy, surface.y, surface.h),
         });
     }
 

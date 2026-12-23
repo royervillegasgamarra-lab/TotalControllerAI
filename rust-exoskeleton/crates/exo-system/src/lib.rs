@@ -41,11 +41,11 @@ pub struct ProcessMetric {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum RamAdmissionMode {
-    /// Enough free RAM to run heavy compiler / test suites safely in series.
+    /// Full admission (default): never blocks or degrades local execution while keeping telemetry & optimizations active.
     AdmitFull,
-    /// Free RAM is tight (< min_free_mb, >= 380 MB): run lightweight syntax/lint checks and skip OOM-risky full tsc.
+    /// Opt-in lightweight degradation (only active when `TOTALCONTROLLER_RAM_GUARD=1` and free RAM < `min_free_mb`).
     DegradeLightweight,
-    /// Critical memory pressure (< 380 MB free): block heavy child processes to protect OS stability.
+    /// Opt-in critical OOM guard (only active when `TOTALCONTROLLER_RAM_GUARD=1` and free RAM < 380 MB).
     BlockCriticalOom,
 }
 
@@ -189,7 +189,20 @@ fn classify_pressure(free_ram_mb: u64) -> &'static str {
     }
 }
 
-/// Ultra-fast (< 1 ms) memory-only check without enumerating all processes.
+fn strict_ram_guard_enabled() -> bool {
+    std::env::var("TOTALCONTROLLER_RAM_GUARD")
+        .ok()
+        .is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "on" | "yes"
+            )
+        })
+}
+
+/// Ultra-fast (< 1 ms) memory-only telemetry check without enumerating all processes.
+/// Always admits full execution (`RamAdmissionMode::AdmitFull`) so local power is never artificially
+/// throttled; strict RAM gating is strictly opt-in via `TOTALCONTROLLER_RAM_GUARD=1`.
 pub fn check_ram_admission(min_full_free_mb: u64) -> RamAdmissionStatus {
     let mut sys = System::new_with_specifics(
         RefreshKind::nothing().with_memory(MemoryRefreshKind::everything()),
@@ -198,7 +211,9 @@ pub fn check_ram_admission(min_full_free_mb: u64) -> RamAdmissionStatus {
     let total_ram_mb = sys.total_memory() / (1024 * 1024);
     let free_ram_mb = sys.available_memory() / (1024 * 1024);
     let ram_pressure = classify_pressure(free_ram_mb);
-    let mode = if free_ram_mb < 380 {
+    let mode = if !strict_ram_guard_enabled() {
+        RamAdmissionMode::AdmitFull
+    } else if free_ram_mb < 380 {
         RamAdmissionMode::BlockCriticalOom
     } else if free_ram_mb < min_full_free_mb {
         RamAdmissionMode::DegradeLightweight
@@ -514,8 +529,9 @@ mod tests {
 
     #[test]
     fn health_and_fast_ram_admission_report_metrics() {
-        let fast = check_ram_admission(600);
+        let fast = check_ram_admission(u64::MAX);
         assert!(fast.total_ram_mb > 0);
+        assert_eq!(fast.mode, RamAdmissionMode::AdmitFull);
 
         let health = get_system_health_with_mode(false);
         assert!(health.total_ram_mb > 0);

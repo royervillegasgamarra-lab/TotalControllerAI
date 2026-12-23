@@ -14,11 +14,11 @@ use std::time::{Duration, Instant};
 
 use exo_core::checkpoint::{create_checkpoint, restore_checkpoint};
 use exo_core::config::{ControlPaths, find_tool_binary, normalize_rel_path};
-use exo_core::git_info::run_git;
+use exo_core::git_info::{find_git_root, run_git};
 use exo_core::privacy::{is_sensitive_path, redact_secrets};
 use exo_core::workspaces::Workspace;
 use exo_core::{ExoError, Result};
-use exo_system::{HeavyTaskLock, RamAdmissionMode, check_ram_admission};
+use exo_system::HeavyTaskLock;
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     ArrowFunctionBody, BinaryOperator, ClassElement, Declaration, ExportDefaultDeclarationKind,
@@ -233,8 +233,34 @@ pub struct TimedCmdOutput {
     pub stderr: String,
 }
 
+/// Terminates a timed-out child process AND its entire descendant process tree
+/// so shells (`powershell.exe`, `cmd.exe`, `sh`) never leave orphan `cargo`/`node`/`python` RAM leaks.
+fn terminate_process_tree(child: &mut std::process::Child) {
+    let pid = child.id();
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = Command::new("pkill")
+            .args(["-KILL", "-P", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 /// Executes a child command with `ZERO_COST_ENV`, stripped secret env vars, file-backed stdio
-/// (immune to 64 KB pipe buffer deadlocks), and a hard kill watchdog after `timeout_ms`.
+/// (immune to 64 KB pipe buffer deadlocks), and a hard process-tree kill watchdog after `timeout_ms`.
 pub fn run_cmd_with_timeout(
     program: &Path,
     args: &[String],
@@ -323,15 +349,13 @@ pub fn run_cmd_with_timeout(
             Ok(None) => {
                 if started.elapsed().as_millis() as u64 >= cap_ms {
                     timed_out = true;
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    terminate_process_tree(&mut child);
                     break;
                 }
                 thread::sleep(Duration::from_millis(20));
             }
             Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                terminate_process_tree(&mut child);
                 break;
             }
         }
@@ -2254,9 +2278,7 @@ pub fn collect_js_ts_ast_mutants(
 }
 
 fn collect_git_changed_lines(repo: &Path, rel_file: &str) -> Option<BTreeSet<usize>> {
-    if !repo.join(".git").exists() {
-        return None;
-    }
+    find_git_root(repo)?;
     let diff = run_git(repo, &["diff", "--unified=0", "--", rel_file])?;
     let mut lines = BTreeSet::new();
     for line in diff.lines() {
@@ -2533,13 +2555,6 @@ pub fn run_mutation_oracle(
     }
 
     let _lock = HeavyTaskLock::acquire(60_000);
-    let ram = check_ram_admission(580);
-    if ram.mode == RamAdmissionMode::BlockCriticalOom {
-        return Err(ExoError::ResourceExhausted(format!(
-            "Critical RAM pressure ({} MB free); mutation testing blocked to protect 8 GB host",
-            ram.free_ram_mb
-        )));
-    }
 
     let is_rust = is_supported_rust(&target_abs);
     let timeout_ms = if opts.timeout_ms == 0 {
@@ -2556,7 +2571,7 @@ pub fn run_mutation_oracle(
             .first()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
-        let mut args = vec!["test".to_string(), "-j".to_string(), "2".to_string()];
+        let mut args = vec!["test".to_string()];
         let suites = if let Some(ref f) = filter {
             args.push(f.clone());
             vec![format!("cargo test {f}")]

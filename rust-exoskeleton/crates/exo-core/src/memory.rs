@@ -107,7 +107,7 @@ fn default_lessons() -> Vec<Lesson> {
             id: "ram-admission-budget".to_string(),
             scope: "global".to_string(),
             category: "hardware".to_string(),
-            rule: "Keep TotalControllerAI strictly within <=500 MB active RAM (<=15 MB typical) and run heavy verification tasks serially under the RAM Admission Guard.".to_string(),
+            rule: "Keep TotalControllerAI ultra-lightweight (~5-8 MB RSS, Zero-Tokio, O(1) disk, idle LSP TTL cleanup) with zero artificial RAM blocking; serialize heavy builds cleanly under HeavyTaskLock.".to_string(),
             source: "TotalControllerAI Defaults".to_string(),
             updated_at: None,
             utility_score: 5.0,

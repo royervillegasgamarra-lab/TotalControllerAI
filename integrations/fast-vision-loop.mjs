@@ -184,6 +184,9 @@ async function main() {
   let prevHash = "";
   let cachedImg = null;
   let cachedMime = "image/jpeg";
+  let lastImgB64 = null;
+  let lastImgMime = "image/jpeg";
+  let consecutiveUnchanged = 0;
 
   try {
     if (opts.sweepFirst) {
@@ -228,22 +231,46 @@ async function main() {
         }
         prevHash = cap.data?.dhashHex ?? prevHash;
         if (cap.data?.changedFromPrev === false && step > 1) {
-          console.log(JSON.stringify({ step, skippedUnchanged: true, capMs, dhash: prevHash }));
-          await new Promise((r) => setTimeout(r, 120));
-          continue;
+          consecutiveUnchanged++;
+          history.push(
+            `step#${step} OBSERVE: screen did not visually change after prior action (unchanged #${consecutiveUnchanged}); adjust target coords, focus window, or try an alternative action/hotkey.`
+          );
+          console.log(
+            JSON.stringify({
+              step,
+              unchangedNotifiedVlm: true,
+              consecutiveUnchanged,
+              capMs,
+              dhash: prevHash,
+            })
+          );
+          if (lastImgB64) {
+            imgB64 = lastImgB64;
+            imgMime = lastImgMime;
+            await new Promise((r) => setTimeout(r, 120));
+          } else {
+            await new Promise((r) => setTimeout(r, 120));
+            continue;
+          }
+        } else {
+          consecutiveUnchanged = 0;
+          imgB64 = cap.imageBase64;
+          imgMime = cap.imageMime;
+          if (imgB64) {
+            lastImgB64 = imgB64;
+            lastImgMime = imgMime;
+          }
+          console.log(
+            JSON.stringify({
+              step,
+              phase: "capture",
+              format: imgMime,
+              capMs,
+              inlineBytes: cap.data?.inlineBytes ?? 0,
+              dhash: prevHash,
+            })
+          );
         }
-        imgB64 = cap.imageBase64;
-        imgMime = cap.imageMime;
-        console.log(
-          JSON.stringify({
-            step,
-            phase: "capture",
-            format: imgMime,
-            capMs,
-            inlineBytes: cap.data?.inlineBytes ?? 0,
-            dhash: prevHash,
-          })
-        );
       }
       cachedImg = null;
 

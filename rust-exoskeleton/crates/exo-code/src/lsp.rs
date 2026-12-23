@@ -1,23 +1,25 @@
-//! Serena-Style Symbolic IDE & On-Demand LSP Bridge (`lsp.rs`).
+//! Serena-Style Symbolic IDE & Persistent TTL LSP Bridge (`lsp.rs`).
 //!
 //! Inspired by `oraios/serena`: gives LLMs compiler-grade symbolic intelligence
 //! (`symbols`, `definition`, `references`, `hover`, `diagnostics`) via real LSP servers
-//! (`typescript-language-server`, `rust-analyzer`, `pyright-langserver`) under the strict
-//! `<= 500 MB` RAM Governor (auto-shutdown after query = `0 MB` idle), with an instant
-//! zero-dependency fallback to our pure-Rust `oxc_parser` + Ego-Graph engine when no external
+//! (`typescript-language-server`, `rust-analyzer`, `pyright-langserver`) cached per
+//! `(workspace, lang)` with a 90 s idle TTL auto-shutdown (`0 MB` idle, zero artificial RAM blocks),
+//! falling back instantly to our pure-Rust `oxc_parser` + Ego-Graph engine when no external
 //! LSP binary is installed.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::Instant;
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::{Mutex, OnceLock};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use exo_core::config::{find_tool_binary, normalize_rel_path};
 use exo_core::privacy::is_sensitive_path;
 use exo_core::workspaces::Workspace;
 use exo_core::{ExoError, Result};
-use exo_system::get_system_health;
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -27,8 +29,12 @@ use crate::parser::{
     validate_js_ts_syntax,
 };
 
-/// Strict RAM ceiling check (keeps active footprint <= 500 MB and protects 8 GB hosts).
-const MIN_FREE_RAM_FOR_EXTERNAL_LSP_MB: u64 = 750;
+/// Idle TTL for cached persistent LSP daemons before automatic clean shutdown (`0 MB` idle).
+pub const LSP_SESSION_IDLE_TTL_SECS: u64 = 90;
+/// Maximum concurrent warm LSP daemons kept in RAM across workspaces/languages (LRU eviction).
+const MAX_ACTIVE_LSP_SESSIONS: usize = 4;
+/// Background reaper poll interval (seconds).
+const LSP_REAPER_POLL_SECS: u64 = 15;
 
 #[derive(Debug, Clone)]
 pub struct LspQueryOptions {
@@ -76,10 +82,12 @@ fn path_to_file_uri(path: &Path) -> String {
 fn discover_lsp_server(repo: &Path, ext: &str) -> Option<(String, PathBuf, Vec<String>)> {
     match ext {
         "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" => {
-            let local_bin = repo
-                .join("node_modules")
-                .join(".bin")
-                .join("typescript-language-server.cmd");
+            let local_bin_name = if cfg!(windows) {
+                "typescript-language-server.cmd"
+            } else {
+                "typescript-language-server"
+            };
+            let local_bin = repo.join("node_modules").join(".bin").join(local_bin_name);
             if local_bin.is_file() {
                 return Some((
                     "typescript-language-server".to_string(),
@@ -104,11 +112,13 @@ fn discover_lsp_server(repo: &Path, ext: &str) -> Option<(String, PathBuf, Vec<S
             })
         }
         "rs" => {
-            if let Ok(home) = std::env::var("USERPROFILE") {
-                let cargo_ra = PathBuf::from(home)
-                    .join(".cargo")
-                    .join("bin")
-                    .join("rust-analyzer.exe");
+            if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
+                let ra_name = if cfg!(windows) {
+                    "rust-analyzer.exe"
+                } else {
+                    "rust-analyzer"
+                };
+                let cargo_ra = PathBuf::from(home).join(".cargo").join("bin").join(ra_name);
                 if cargo_ra.is_file() {
                     return Some(("rust-analyzer".to_string(), cargo_ra, Vec::new()));
                 }
@@ -178,16 +188,117 @@ fn read_lsp_frame<R: BufRead>(reader: &mut R) -> Option<Value> {
     serde_json::from_slice(&buf).ok()
 }
 
-fn try_external_lsp_query(
-    repo: &Path,
-    file_abs: &Path,
-    ext: &str,
-    opts: &LspQueryOptions,
-) -> Option<(String, Value)> {
-    let health = get_system_health();
-    if health.free_ram_mb < MIN_FREE_RAM_FOR_EXTERNAL_LSP_MB {
-        return None;
+struct CachedLspSession {
+    srv_name: String,
+    child: Child,
+    stdin: ChildStdin,
+    reader: BufReader<ChildStdout>,
+    next_id: u64,
+    opened_docs: HashMap<String, i32>,
+    last_used: Instant,
+}
+
+impl CachedLspSession {
+    fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
     }
+
+    fn shutdown(mut self) {
+        let shutdown_id = self.next_id;
+        let _ = write_lsp_frame(
+            &mut self.stdin,
+            &json!({ "jsonrpc": "2.0", "id": shutdown_id, "method": "shutdown", "params": null }),
+        );
+        let _ = write_lsp_frame(
+            &mut self.stdin,
+            &json!({ "jsonrpc": "2.0", "method": "exit", "params": null }),
+        );
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+type LspPoolKey = (String, String);
+
+fn lsp_pool() -> &'static Mutex<HashMap<LspPoolKey, CachedLspSession>> {
+    static POOL: OnceLock<Mutex<HashMap<LspPoolKey, CachedLspSession>>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn lsp_idle_ttl() -> Duration {
+    let secs = std::env::var("TOTALCONTROLLER_LSP_TTL_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|s| s.clamp(10, 600))
+        .unwrap_or(LSP_SESSION_IDLE_TTL_SECS);
+    Duration::from_secs(secs)
+}
+
+fn lang_group_for_ext(ext: &str) -> &'static str {
+    match ext {
+        "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" => "ts",
+        "rs" => "rs",
+        "py" => "py",
+        _ => "other",
+    }
+}
+
+fn evict_stale_lsp_sessions(
+    pool: &mut HashMap<LspPoolKey, CachedLspSession>,
+    ttl: Duration,
+) -> usize {
+    let stale_keys: Vec<LspPoolKey> = pool
+        .iter_mut()
+        .filter_map(|(k, sess)| {
+            if sess.last_used.elapsed() >= ttl || !sess.is_alive() {
+                Some(k.clone())
+            } else {
+                None
+            }
+        })
+        .collect();
+    let count = stale_keys.len();
+    for k in stale_keys {
+        if let Some(sess) = pool.remove(&k) {
+            sess.shutdown();
+        }
+    }
+    count
+}
+
+fn ensure_lsp_reaper_started() {
+    static STARTED: OnceLock<()> = OnceLock::new();
+    STARTED.get_or_init(|| {
+        let _ = thread::Builder::new()
+            .name("tca-lsp-reaper".to_string())
+            .spawn(|| {
+                loop {
+                    thread::sleep(Duration::from_secs(LSP_REAPER_POLL_SECS));
+                    let ttl = lsp_idle_ttl();
+                    if let Ok(mut guard) = lsp_pool().lock()
+                        && !guard.is_empty()
+                    {
+                        evict_stale_lsp_sessions(&mut guard, ttl);
+                    }
+                }
+            });
+    });
+}
+
+/// Cleanly terminates all warm cached LSP sessions (called on MCP server exit or low RAM).
+pub fn shutdown_all_lsp_sessions() -> usize {
+    let Ok(mut guard) = lsp_pool().lock() else {
+        return 0;
+    };
+    let drained: Vec<CachedLspSession> = guard.drain().map(|(_, s)| s).collect();
+    let count = drained.len();
+    for sess in drained {
+        sess.shutdown();
+    }
+    count
+}
+
+fn spawn_lsp_session(repo: &Path, ext: &str) -> Option<CachedLspSession> {
     let (srv_name, bin, args) = discover_lsp_server(repo, ext)?;
     let mut child = Command::new(&bin)
         .args(&args)
@@ -201,19 +312,8 @@ fn try_external_lsp_query(
     let mut stdin = child.stdin.take()?;
     let stdout = child.stdout.take()?;
     let mut reader = BufReader::new(stdout);
-
     let root_uri = path_to_file_uri(repo);
-    let file_uri = path_to_file_uri(file_abs);
-    let src = fs::read_to_string(file_abs).ok()?;
-    let lang_id = match ext {
-        "ts" | "tsx" => "typescript",
-        "js" | "jsx" | "mjs" => "javascript",
-        "rs" => "rust",
-        "py" => "python",
-        _ => "plaintext",
-    };
 
-    // 1. initialize
     write_lsp_frame(
         &mut stdin,
         &json!({
@@ -223,14 +323,18 @@ fn try_external_lsp_query(
             "params": {
                 "processId": std::process::id(),
                 "rootUri": root_uri,
-                "capabilities": {}
+                "capabilities": {
+                    "textDocument": {
+                        "synchronization": { "didSave": false, "willSave": false }
+                    }
+                }
             }
         }),
     )
     .ok()?;
 
     let mut init_ok = false;
-    for _ in 0..16 {
+    for _ in 0..32 {
         let Some(msg) = read_lsp_frame(&mut reader) else {
             break;
         };
@@ -238,32 +342,126 @@ fn try_external_lsp_query(
             init_ok = msg.get("result").is_some();
             break;
         }
+        // Reply to any server-to-client request during init so servers never block
+        if msg.get("method").is_some()
+            && let Some(srv_req_id) = msg.get("id")
+        {
+            let _ = write_lsp_frame(
+                &mut stdin,
+                &json!({ "jsonrpc": "2.0", "id": srv_req_id, "result": null }),
+            );
+        }
     }
     if !init_ok {
         let _ = child.kill();
+        let _ = child.wait();
         return None;
     }
 
-    // 2. initialized + didOpen
     let _ = write_lsp_frame(
         &mut stdin,
         &json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
     );
-    let _ = write_lsp_frame(
-        &mut stdin,
-        &json!({
-            "jsonrpc": "2.0",
-            "method": "textDocument/didOpen",
-            "params": {
-                "textDocument": {
-                    "uri": file_uri,
-                    "languageId": lang_id,
-                    "version": 1,
-                    "text": src
+
+    Some(CachedLspSession {
+        srv_name,
+        child,
+        stdin,
+        reader,
+        next_id: 2,
+        opened_docs: HashMap::new(),
+        last_used: Instant::now(),
+    })
+}
+
+fn try_external_lsp_query(
+    repo: &Path,
+    file_abs: &Path,
+    ext: &str,
+    opts: &LspQueryOptions,
+) -> Option<(String, Value)> {
+    ensure_lsp_reaper_started();
+
+    let repo_key = fs::canonicalize(repo)
+        .unwrap_or_else(|_| repo.to_path_buf())
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    let pool_key: LspPoolKey = (repo_key, lang_group_for_ext(ext).to_string());
+    let ttl = lsp_idle_ttl();
+
+    let mut session = {
+        let mut guard = lsp_pool().lock().ok()?;
+        evict_stale_lsp_sessions(&mut guard, ttl);
+        guard.remove(&pool_key)
+    };
+
+    let mut reused = false;
+    if let Some(ref mut s) = session {
+        if s.is_alive() {
+            reused = true;
+        } else if let Some(dead) = session.take() {
+            dead.shutdown();
+        }
+    }
+    let mut sess = match session {
+        Some(s) => s,
+        None => spawn_lsp_session(repo, ext)?,
+    };
+
+    let file_uri = path_to_file_uri(file_abs);
+    let Ok(src) = fs::read_to_string(file_abs) else {
+        sess.last_used = Instant::now();
+        if let Ok(mut guard) = lsp_pool().lock() {
+            guard.insert(pool_key, sess);
+        }
+        return None;
+    };
+    let lang_id = match ext {
+        "ts" | "tsx" => "typescript",
+        "js" | "jsx" | "mjs" => "javascript",
+        "rs" => "rust",
+        "py" => "python",
+        _ => "plaintext",
+    };
+
+    let sync_ok = if let Some(ver) = sess.opened_docs.get_mut(&file_uri) {
+        *ver = ver.saturating_add(1);
+        write_lsp_frame(
+            &mut sess.stdin,
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didChange",
+                "params": {
+                    "textDocument": { "uri": file_uri, "version": *ver },
+                    "contentChanges": [{ "text": src }]
                 }
-            }
-        }),
-    );
+            }),
+        )
+        .is_ok()
+    } else {
+        sess.opened_docs.insert(file_uri.clone(), 1);
+        write_lsp_frame(
+            &mut sess.stdin,
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {
+                    "textDocument": {
+                        "uri": file_uri,
+                        "languageId": lang_id,
+                        "version": 1,
+                        "text": src
+                    }
+                }
+            }),
+        )
+        .is_ok()
+    };
+
+    if !sync_ok {
+        sess.shutdown();
+        return None;
+    }
 
     let line0 = opts.line.unwrap_or(1).saturating_sub(1);
     let char0 = opts.character.unwrap_or(0);
@@ -290,35 +488,71 @@ fn try_external_lsp_query(
         ),
     };
 
-    let _ = write_lsp_frame(
-        &mut stdin,
-        &json!({ "jsonrpc": "2.0", "id": 2, "method": method, "params": params }),
-    );
+    let req_id = sess.next_id;
+    sess.next_id = sess.next_id.saturating_add(1);
+    if write_lsp_frame(
+        &mut sess.stdin,
+        &json!({ "jsonrpc": "2.0", "id": req_id, "method": method, "params": params }),
+    )
+    .is_err()
+    {
+        sess.shutdown();
+        return None;
+    }
 
     let mut answer = None;
-    for _ in 0..24 {
-        let Some(msg) = read_lsp_frame(&mut reader) else {
+    let mut pipe_alive = true;
+    for _ in 0..48 {
+        let Some(msg) = read_lsp_frame(&mut sess.reader) else {
+            pipe_alive = false;
             break;
         };
-        if msg.get("id").and_then(Value::as_u64) == Some(2) {
+        if msg.get("id").and_then(Value::as_u64) == Some(req_id) {
             answer = msg.get("result").cloned();
             break;
         }
+        if msg.get("method").is_some()
+            && let Some(srv_req_id) = msg.get("id")
+        {
+            let _ = write_lsp_frame(
+                &mut sess.stdin,
+                &json!({ "jsonrpc": "2.0", "id": srv_req_id, "result": null }),
+            );
+        }
     }
 
-    // Clean shutdown -> 0 MB idle RAM
-    let _ = write_lsp_frame(
-        &mut stdin,
-        &json!({ "jsonrpc": "2.0", "id": 3, "method": "shutdown", "params": null }),
-    );
-    let _ = write_lsp_frame(
-        &mut stdin,
-        &json!({ "jsonrpc": "2.0", "method": "exit", "params": null }),
-    );
-    let _ = child.kill();
-    let _ = child.wait();
+    let engine_label = if reused {
+        format!("lsp:{}:warm", sess.srv_name)
+    } else {
+        format!("lsp:{}:cold", sess.srv_name)
+    };
 
-    answer.map(|val| (format!("lsp:{srv_name}"), val))
+    if pipe_alive && sess.is_alive() {
+        sess.last_used = Instant::now();
+        if let Ok(mut guard) = lsp_pool().lock() {
+            // Enforce max concurrent LSP daemons (LRU eviction by oldest `last_used`)
+            while guard.len() >= MAX_ACTIVE_LSP_SESSIONS {
+                let oldest_key = guard
+                    .iter()
+                    .min_by_key(|(_, s)| s.last_used)
+                    .map(|(k, _)| k.clone());
+                if let Some(k) = oldest_key
+                    && let Some(evicted) = guard.remove(&k)
+                {
+                    evicted.shutdown();
+                } else {
+                    break;
+                }
+            }
+            guard.insert(pool_key, sess);
+        } else {
+            sess.shutdown();
+        }
+    } else {
+        sess.shutdown();
+    }
+
+    answer.map(|val| (engine_label, val))
 }
 
 /// Executes Serena-style symbolic code intelligence (`symbols`, `definition`, `references`, `hover`, `diagnostics`).
@@ -455,4 +689,19 @@ pub fn query_symbolic_lsp(
         elapsed_ms: started.elapsed().as_millis() as u64,
         result: serde_json::to_value(ego)?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lsp_pool_helpers_classify_groups_and_respect_ttl_bounds() {
+        assert_eq!(lang_group_for_ext("ts"), "ts");
+        assert_eq!(lang_group_for_ext("tsx"), "ts");
+        assert_eq!(lang_group_for_ext("rs"), "rs");
+        assert_eq!(lang_group_for_ext("py"), "py");
+        assert_eq!(lsp_idle_ttl().as_secs(), LSP_SESSION_IDLE_TTL_SECS);
+        assert_eq!(shutdown_all_lsp_sessions(), 0);
+    }
 }

@@ -10,6 +10,9 @@ use serde_json::{Value, json};
 use crate::catalog::{build_tool_catalog, system2_cognitive_prompt};
 use crate::handle_mcp_tool_call;
 
+/// Hard safety cap on a single Content-Length framed JSON-RPC message (16 MiB) to prevent OOM on 8 GB hosts.
+const MAX_RPC_CONTENT_LENGTH_BYTES: usize = 16 * 1024 * 1024;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WireFraming {
     Ndjson,
@@ -37,6 +40,14 @@ fn read_next_rpc_message<R: BufRead>(reader: &mut R) -> io::Result<Option<(Value
                     format!("Invalid Content-Length header '{len_str}': {e}"),
                 )
             })?;
+            if content_len > MAX_RPC_CONTENT_LENGTH_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "Content-Length {content_len} exceeds max allowed {MAX_RPC_CONTENT_LENGTH_BYTES} bytes"
+                    ),
+                ));
+            }
             // Consume remaining headers until blank line
             loop {
                 let mut hdr = String::new();
@@ -117,6 +128,7 @@ pub fn process_mcp_message(paths: &ControlPaths, msg: &Value) -> Option<Value> {
                 .and_then(Value::as_str)
                 .unwrap_or("2024-11-05");
             let negotiated = match client_ver {
+                "2025-11-25" => "2025-11-25",
                 "2025-06-18" => "2025-06-18",
                 "2025-03-26" => "2025-03-26",
                 _ => "2024-11-05",
@@ -468,7 +480,10 @@ pub fn run_stdio_server(paths: &ControlPaths) -> exo_core::Result<()> {
                     write_rpc_response(&mut writer, &reply, framing)?;
                 }
             }
-            Ok(None) => break, // Clean EOF from MCP host
+            Ok(None) => {
+                let _ = exo_code::lsp::shutdown_all_lsp_sessions();
+                break; // Clean EOF from MCP host
+            }
             Err(err) => {
                 let _ = writeln!(io::stderr(), "[totalcontrollerai rpc parse error] {err}");
                 let parse_err = rpc_err(Value::Null, -32700, &format!("Parse error: {err}"));

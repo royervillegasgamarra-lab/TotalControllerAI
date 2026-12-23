@@ -190,7 +190,7 @@ pub fn build_tool_catalog() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "tca_code_verify",
-            description: "Polymorphic verification & deep oracle pipeline (Next.js/TS, Python Constitutional, Rust Workspace) under HeavyTaskLock and 8GB RAM Governor. Supports profile='standard' (compiler/lint/arch/impact tests), 'falsify' (SplitMix64 adversarial property testing + counterexample shrinking in %TEMP%), 'mutate' (diff-scoped oxc_ast mutation testing <=8 mutants with SHA-256 rollback), and 'bench' (warmup + p50/p95 micro-benchmark).",
+            description: "Polymorphic verification & deep oracle pipeline (Next.js/TS, Python Constitutional, Rust Workspace) serialized cleanly under HeavyTaskLock without artificial RAM blocks. Supports profile='standard' (compiler/lint/arch/impact tests), 'falsify' (SplitMix64 adversarial property testing + counterexample shrinking in %TEMP%), 'mutate' (diff-scoped oxc_ast mutation testing <=8 mutants with SHA-256 rollback), and 'bench' (warmup + p50/p95 micro-benchmark).",
             annotations: ToolAnnotations {
                 read_only_hint: true,
                 destructive_hint: false,
@@ -252,7 +252,7 @@ pub fn build_tool_catalog() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "tca_solve",
-            description: "OpenEvolve + MAP-Elites + Reflexion v5 Evolutionary Innovation Engine: mode='ideate' emits 3 orthogonal lenses; mode='blueprint' synthesizes algebraic state/invariant contracts and audits oxc_ast Core Purity; mode='tournament' runs the L0->L1->L2 cascade funnel across up to 6 candidates with 100-pt Anti-Goodhart AST fitness and promotes winners to memory/mechanisms/; mode='evolve' recombines niche elites + mechanisms; mode='self-evolve' runs trace-driven self-evolution guarded by Frozen Evaluator SHA-256 and Pareto Archive (<=10 niches).",
+            description: "OpenEvolve + MAP-Elites + Reflexion v5 Evolutionary Innovation Engine: mode='ideate' emits 3 orthogonal lenses; mode='blueprint' synthesizes algebraic state/invariant contracts and audits oxc_ast Core Purity; mode='tournament' runs the L0->L1->L2 cascade funnel across up to 16 candidates with 100-pt Anti-Goodhart AST fitness and promotes winners to memory/mechanisms/; mode='evolve' recombines niche elites + mechanisms; mode='self-evolve' runs trace-driven self-evolution guarded by Frozen Evaluator SHA-256 and Pareto Archive (<=10 niches).",
             annotations: ToolAnnotations {
                 read_only_hint: false,
                 destructive_hint: false,
@@ -270,7 +270,7 @@ pub fn build_tool_catalog() -> Vec<ToolSpec> {
                     "invariants": { "type": "array", "items": { "type": "string" }, "description": "Optional domain invariants for mode='blueprint'." },
                     "candidates": {
                         "type": "array",
-                        "maxItems": 6,
+                        "maxItems": 16,
                         "items": {
                             "type": "object",
                             "required": ["id", "ops"],
@@ -335,8 +335,9 @@ pub fn build_tool_catalog() -> Vec<ToolSpec> {
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "op": { "type": "string", "enum": ["uia", "ocr", "windows", "capture"], "default": "uia" },
+                    "op": { "type": "string", "enum": ["uia", "ocr", "windows", "monitors", "capture"], "default": "uia" },
                     "title": { "type": "string", "description": "Optional window title substring." },
+                    "monitor": { "type": "integer", "minimum": 0, "description": "Optional 0-based monitor index for capture (defaults to primary monitor)." },
                     "limit": { "type": "integer", "minimum": 5, "maximum": 200, "default": 45 },
                     "roi": { "type": "string", "description": "Optional ROI crop 'x,y,w,h' for capture." },
                     "annotateSom": { "type": "boolean", "default": false, "description": "Overlay #1..#N Set-of-Mark bounding boxes from last UIA snapshot." },
@@ -349,7 +350,7 @@ pub fn build_tool_catalog() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "tca_screen_act",
-            description: "Skydive/Freefall-fluid 4-Mode Windows actuation (dry-run, background, drive, guide with live Win32 click-through visual halo). Supports single actions, 25-step macro sequences, OCR click-text/wait-text, click-ref (#e1 UIA or #o1 OCR), highlight, smooth drag, scroll, DXGI dHash wait-change, and Escx2 + Human-Mouse-Opposition instant abort.",
+            description: "Skydive/Freefall-fluid 4-Mode Windows/Linux actuation (dry-run, background, drive, guide with live Win32 click-through visual halo). Supports single actions, 25-step macro sequences, OCR click-text/wait-text, click-ref (#e1 UIA or #o1 OCR), highlight, smooth drag, scroll, DXGI dHash wait-change, auto-focused sweep-capture, instant native clipboard (clipboard-read/write/paste-text), native window management (move/resize/bounds/maximize/minimize/restore/snap-left/right/top/bottom/center), and Escx2 + Human-Mouse-Opposition instant abort.",
             annotations: ToolAnnotations {
                 read_only_hint: false,
                 destructive_hint: true,
@@ -360,7 +361,8 @@ pub fn build_tool_catalog() -> Vec<ToolSpec> {
                 "required": ["action"],
                 "properties": {
                     "mode": { "type": "string", "enum": ["dry-run", "background", "drive", "guide"], "default": "dry-run" },
-                    "action": { "type": "string", "enum": ["uia-pattern", "click-text", "wait-text", "click-ref", "highlight", "focus", "open", "click", "double-click", "scroll", "drag", "type", "hotkey", "wait", "wait-change", "sequence", "sweep-capture"] },
+                    "action": { "type": "string", "enum": ["uia-pattern", "click-text", "wait-text", "click-ref", "highlight", "focus", "open", "click", "double-click", "scroll", "drag", "type", "hotkey", "wait", "wait-change", "sequence", "sweep-capture", "clipboard-read", "clipboard-write", "paste-text", "window-manage"] },
+                    "windowOp": { "type": "string", "enum": ["move", "resize", "bounds", "maximize", "minimize", "restore", "snap-left", "snap-right", "snap-top", "snap-bottom", "center"], "description": "Window operation for action='window-manage'." },
                     "steps": {
                         "type": "array",
                         "maxItems": 25,
@@ -487,7 +489,7 @@ pub fn build_tool_catalog() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "tca_code_lsp",
-            description: "Serena-style compiler-grade symbolic code intelligence (symbols, definition, references, hover, diagnostics) via on-demand LSP servers (typescript-language-server, rust-analyzer, pyright) under the <=500 MB RAM Governor with instant zero-dependency pure-Rust AST + Ego-Graph fallback.",
+            description: "Serena-style compiler-grade symbolic code intelligence (symbols, definition, references, hover, diagnostics) via persistent warm LSP servers (typescript-language-server, rust-analyzer, pyright) with 90s idle TTL cleanup and instant zero-dependency pure-Rust AST + Ego-Graph fallback.",
             annotations: ToolAnnotations {
                 read_only_hint: true,
                 destructive_hint: false,

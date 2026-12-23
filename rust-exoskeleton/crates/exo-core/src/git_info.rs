@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde::Serialize;
@@ -83,9 +83,21 @@ pub fn parse_porcelain_v2_branch(raw: &str) -> (Option<String>, Option<String>, 
     (branch, head_sha, changed)
 }
 
+/// Walks parent directories starting at `path` to locate the enclosing Git repository root
+/// (supports nested workspaces such as monorepo packages or `rust-exoskeleton/`).
+pub fn find_git_root(path: &Path) -> Option<PathBuf> {
+    let start = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    for ancestor in start.ancestors() {
+        if ancestor.join(".git").exists() {
+            return Some(ancestor.to_path_buf());
+        }
+    }
+    None
+}
+
 pub fn inspect_git_repo(repo: &Path, invariants: Option<&WorkspaceInvariants>) -> RepoGitSnapshot {
     let env_local_sha256 = sha256_file(&repo.join(".env.local"));
-    if !repo.join(".git").exists() {
+    if find_git_root(repo).is_none() {
         return RepoGitSnapshot {
             is_git_repo: false,
             branch: None,
@@ -157,5 +169,20 @@ mod tests {
             Some("d4841f0053cf5f9a3cb9d88e9c28df250f2107b7")
         );
         assert_eq!(changed, vec!["src/modules/app.ts", "src/new file.ts"]);
+    }
+
+    #[test]
+    fn finds_git_root_from_nested_subdirectory() {
+        let base = std::env::temp_dir().join(format!("tca-git-root-test-{}", std::process::id()));
+        let nested = base.join("packages").join("nested-crate");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join(".git")).expect("create .git");
+        fs::create_dir_all(&nested).expect("create nested");
+
+        let found = find_git_root(&nested).expect("should find enclosing .git");
+        let expected = fs::canonicalize(&base).unwrap_or(base.clone());
+        assert_eq!(found, expected);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

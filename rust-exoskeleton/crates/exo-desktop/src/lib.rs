@@ -508,4 +508,91 @@ level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theigh
         assert_eq!(dry.intent_digest.len(), 64);
         assert!(dispatch_action(DesktopMode::Background, sweep, &ks).is_err());
     }
+
+    #[test]
+    fn block3_multimonitor_alignment_snap_rects_and_clipboard_winmanage_governance_work() {
+        use crate::actions::resolve_xy_in_bounds;
+        use crate::dpi_win32::{
+            VirtualScreen, active_normalized_bounds, clear_capture_surface, compute_snap_rect,
+            record_capture_surface,
+        };
+
+        // Multi-monitor capture surface alignment: secondary display at x=1920..3840
+        let secondary = VirtualScreen {
+            x: 1920,
+            y: 0,
+            w: 1920,
+            h: 1080,
+        };
+        record_capture_surface(secondary);
+        assert_eq!(active_normalized_bounds(), secondary);
+        assert_eq!(
+            resolve_xy_in_bounds(500, 500, true, active_normalized_bounds()),
+            (2880, 540)
+        );
+        // Window-local capture surface alignment
+        let blender_win = VirtualScreen {
+            x: 100,
+            y: 80,
+            w: 1200,
+            h: 800,
+        };
+        record_capture_surface(blender_win);
+        assert_eq!(
+            resolve_xy_in_bounds(500, 500, true, active_normalized_bounds()),
+            (700, 480)
+        );
+        clear_capture_surface();
+
+        // Deterministic window snap geometry
+        assert_eq!(
+            compute_snap_rect("snap-left", secondary, 800, 600),
+            Some((1920, 0, 960, 1080))
+        );
+        assert_eq!(
+            compute_snap_rect("snap-right", secondary, 800, 600),
+            Some((2880, 0, 960, 1080))
+        );
+        assert_eq!(
+            compute_snap_rect("center", secondary, 800, 600),
+            Some((2480, 240, 800, 600))
+        );
+        assert_eq!(compute_snap_rect("unknown", secondary, 800, 600), None);
+
+        // Governance & validation for new actions (DryRun / Background)
+        let ks = KillSwitch::new_inactive();
+        let bad_win = DesktopAction::WindowManage {
+            title: Some("Notepad".to_string()),
+            op: "invalid-op".to_string(),
+            x: None,
+            y: None,
+            w: None,
+            h: None,
+            normalized: false,
+        };
+        assert!(dispatch_action(DesktopMode::DryRun, bad_win, &ks).is_err());
+
+        let good_win = DesktopAction::WindowManage {
+            title: Some("Blender".to_string()),
+            op: "snap-left".to_string(),
+            x: None,
+            y: None,
+            w: None,
+            h: None,
+            normalized: false,
+        };
+        let dry_win = dispatch_action(DesktopMode::DryRun, good_win, &ks).expect("dry win");
+        assert!(!dry_win.executed);
+        assert_eq!(dry_win.intent_digest.len(), 64);
+
+        // PasteText is Drive-only (blocked in Background), whereas ClipboardWrite is Background-safe
+        let paste = DesktopAction::PasteText {
+            text: "print('hello')".to_string(),
+        };
+        assert!(dispatch_action(DesktopMode::Background, paste, &ks).is_err());
+        let cb_write = DesktopAction::ClipboardWrite {
+            text: "tca-test".to_string(),
+        };
+        assert!(dispatch_action(DesktopMode::DryRun, cb_write, &ks).is_ok());
+    }
 }

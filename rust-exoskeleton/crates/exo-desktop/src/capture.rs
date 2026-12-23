@@ -12,7 +12,9 @@ use xcap::image::codecs::png::{CompressionType, FilterType as PngFilterType, Png
 use xcap::image::{ColorType, ImageEncoder, Rgba, RgbaImage, imageops};
 use xcap::{Monitor, Window};
 
-use crate::dpi_win32::{init_dpi_awareness, virtual_screen_bounds};
+use crate::dpi_win32::{
+    VirtualScreen, init_dpi_awareness, record_capture_surface, virtual_screen_bounds,
+};
 use crate::uia::latest_cached_uia_targets_for_hwnd;
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -27,6 +29,8 @@ pub struct RoiRect {
 #[derive(Debug, Clone, Default)]
 pub struct CaptureOptions<'a> {
     pub window_title: Option<&'a str>,
+    /// Optional 0-based monitor index when capturing a full display (`None` = primary monitor).
+    pub monitor: Option<usize>,
     pub custom_path: Option<&'a Path>,
     pub prev_hash: Option<&'a str>,
     pub roi: Option<RoiRect>,
@@ -43,6 +47,8 @@ pub struct CaptureOptions<'a> {
 pub struct CaptureReport {
     pub path: String,
     pub source: String,
+    pub origin_x: i32,
+    pub origin_y: i32,
     pub width: u32,
     pub height: u32,
     pub scale_factor: f32,
@@ -210,9 +216,18 @@ pub fn capture_raw_frame(window_title: Option<&str>) -> Result<RgbaImage> {
             .ok_or_else(|| {
                 ExoError::NotFound(format!("Window not found for live capture: {needle}"))
             })?;
-        return target
+        let wx = target.x().unwrap_or(0);
+        let wy = target.y().unwrap_or(0);
+        let img = target
             .capture_image()
-            .map_err(|e| ExoError::InvalidInput(format!("xcap window capture failed: {e}")));
+            .map_err(|e| ExoError::InvalidInput(format!("xcap window capture failed: {e}")))?;
+        record_capture_surface(VirtualScreen {
+            x: wx,
+            y: wy,
+            w: img.width().max(1) as i32,
+            h: img.height().max(1) as i32,
+        });
+        return Ok(img);
     }
 
     let monitors = Monitor::all()
@@ -222,9 +237,18 @@ pub fn capture_raw_frame(window_title: Option<&str>) -> Result<RgbaImage> {
         .find(|m| m.is_primary().unwrap_or(false))
         .or_else(|| monitors.first())
         .ok_or_else(|| ExoError::NotFound("No monitors detected by xcap".to_string()))?;
-    primary
+    let mx = primary.x().unwrap_or(0);
+    let my = primary.y().unwrap_or(0);
+    let img = primary
         .capture_image()
-        .map_err(|e| ExoError::InvalidInput(format!("xcap monitor capture failed: {e}")))
+        .map_err(|e| ExoError::InvalidInput(format!("xcap monitor capture failed: {e}")))?;
+    record_capture_surface(VirtualScreen {
+        x: mx,
+        y: my,
+        w: img.width().max(1) as i32,
+        h: img.height().max(1) as i32,
+    });
+    Ok(img)
 }
 
 /// Draws a crisp `#N` corner index badge onto a tile using the built-in 5×7 bitmap font.
@@ -522,18 +546,27 @@ pub fn capture_screen_with_options(
         None => {
             let monitors = Monitor::all()
                 .map_err(|e| ExoError::InvalidInput(format!("xcap Monitor::all failed: {e}")))?;
-            let primary = monitors
-                .iter()
-                .find(|m| m.is_primary().unwrap_or(false))
-                .or_else(|| monitors.first())
-                .ok_or_else(|| ExoError::NotFound("No monitors detected by xcap".to_string()))?;
-            let name = primary
+            let chosen = if let Some(mon_idx) = opts.monitor {
+                monitors.get(mon_idx).ok_or_else(|| {
+                    ExoError::NotFound(format!(
+                        "Monitor index {mon_idx} out of range (detected {} monitor(s))",
+                        monitors.len()
+                    ))
+                })?
+            } else {
+                monitors
+                    .iter()
+                    .find(|m| m.is_primary().unwrap_or(false))
+                    .or_else(|| monitors.first())
+                    .ok_or_else(|| ExoError::NotFound("No monitors detected by xcap".to_string()))?
+            };
+            let name = chosen
                 .name()
                 .unwrap_or_else(|_| "primary-monitor".to_string());
-            let mx = primary.x().unwrap_or_else(|_| virtual_screen_bounds().x);
-            let my = primary.y().unwrap_or_else(|_| virtual_screen_bounds().y);
-            let scale = primary.scale_factor().unwrap_or(1.0);
-            let image = primary
+            let mx = chosen.x().unwrap_or_else(|_| virtual_screen_bounds().x);
+            let my = chosen.y().unwrap_or_else(|_| virtual_screen_bounds().y);
+            let scale = chosen.scale_factor().unwrap_or(1.0);
+            let image = chosen
                 .capture_image()
                 .map_err(|e| ExoError::InvalidInput(format!("xcap monitor capture failed: {e}")))?;
             (image, format!("monitor:{name}"), scale, mx, my)
@@ -551,6 +584,15 @@ pub fn capture_screen_with_options(
         origin_x += rx as i32;
         origin_y += ry as i32;
     }
+
+    // Record exact captured surface bounds so subsequent `normalized=true` clicks map 1:1
+    // across multi-monitor, secondary-display, window, or ROI captures.
+    record_capture_surface(VirtualScreen {
+        x: origin_x,
+        y: origin_y,
+        w: img.width().max(1) as i32,
+        h: img.height().max(1) as i32,
+    });
 
     // Compute dHash BEFORE drawing SoM overlays so perceptual change detection reflects pure UI state
     let dhash_hex = format_dhash(compute_dhash_64(&img));
@@ -635,6 +677,8 @@ pub fn capture_screen_with_options(
     Ok(CaptureReport {
         path: out_path.to_string_lossy().to_string(),
         source,
+        origin_x,
+        origin_y,
         width,
         height,
         scale_factor,
@@ -659,6 +703,7 @@ pub fn capture_screen(
         paths,
         &CaptureOptions {
             window_title,
+            monitor: None,
             custom_path,
             prev_hash,
             roi: None,

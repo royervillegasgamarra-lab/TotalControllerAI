@@ -711,9 +711,9 @@ pub fn run_evolutionary_tournament(
             "exo_solve requires at least 1 candidate in 'candidates'".to_string(),
         ));
     }
-    if opts.candidates.len() > 6 {
+    if opts.candidates.len() > 16 {
         return Err(ExoError::InvalidInput(
-            "exo_solve accepts at most 6 candidates per generation to protect 8 GB RAM".to_string(),
+            "exo_solve accepts at most 16 candidates per generation".to_string(),
         ));
     }
 
