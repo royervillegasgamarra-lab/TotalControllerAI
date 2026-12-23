@@ -202,6 +202,7 @@ pub fn encode_fast_inline_jpeg(
 /// Captures a raw in-memory `RgbaImage` of a target window or primary monitor without disk I/O.
 pub fn capture_raw_frame(window_title: Option<&str>) -> Result<RgbaImage> {
     init_dpi_awareness();
+    let _unseen = crate::overlay::orb_unseen(3_000);
     if let Some(needle) = window_title.map(str::trim).filter(|s| !s.is_empty()) {
         let lower = needle.to_ascii_lowercase();
         let windows = Window::all()
@@ -497,6 +498,7 @@ pub fn capture_screen_with_options(
     opts: &CaptureOptions<'_>,
 ) -> Result<CaptureReport> {
     init_dpi_awareness();
+    let _unseen = crate::overlay::orb_unseen(3_000);
     let started = Instant::now();
     fs::create_dir_all(&paths.captures_dir)?;
 
@@ -718,6 +720,7 @@ pub fn capture_screen(
 /// Fast in-memory primary screen dHash probe (no PNG disk write) for `app_response_ms` Six-Clock delta.
 pub fn fast_screen_dhash_probe() -> Option<u64> {
     init_dpi_awareness();
+    let _unseen = crate::overlay::orb_unseen(3_000);
     let monitors = Monitor::all().ok()?;
     let primary = monitors
         .iter()
@@ -731,6 +734,8 @@ pub fn fast_screen_dhash_probe() -> Option<u64> {
 /// visibly reacts (`hamming >= 2`) and then stays stable for `settle_ms` (`120 ms` default),
 /// avoiding both premature clicks and blind multi-second sleeps.
 pub fn wait_for_visual_settle(max_wait_ms: u64, settle_ms: u64) -> VisualSettleReport {
+    // Its movement would look like the screen answering.
+    let _unseen = crate::overlay::orb_unseen(9_000);
     let started = Instant::now();
     let cap_ms = max_wait_ms.clamp(100, 8_000);
     let settle_target = settle_ms.clamp(40, 1_500);
