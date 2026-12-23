@@ -1,0 +1,43 @@
+# Build artifacts & compiled binaries
+target/
+rust-exoskeleton/target/
+bin/*.exe
+bin/*.bak
+bin/*.old*
+bin/*.cmd
+bin/totalcontrollerai
+rust-exoskeleton/.cargo/config.toml
+rust-exoskeleton/.cargo/tools/*.exe
+
+# Runtime local state, memory, tokens & captures
+memory/
+captures/
+checkpoints/
+.mcp-http-token
+*.log
+*.jsonl
+
+# Sensitive secrets & credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+mcp_oauth_tokens.json
+credentials.json
+
+# Generated 1-click launchers & temp files
+Start-Web-Bridge-*.cmd
+Start-Skydive.cmd
+*.tca.bak
+*.blend
+*.blend1
+*.sheet.png
+*.4view.png
+*.glb
+*.fbx
+*.stl
+.DS_Store
+Thumbs.db

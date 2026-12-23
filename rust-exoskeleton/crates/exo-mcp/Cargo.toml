@@ -1,0 +1,17 @@
+[package]
+name = "exo-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "totalcontrollerai"
+path = "src/main.rs"
+
+[dependencies]
+exo-core = { path = "../exo-core" }
+exo-system = { path = "../exo-system" }
+exo-code = { path = "../exo-code" }
+exo-desktop = { path = "../exo-desktop" }
+serde.workspace = true
+serde_json.workspace = true

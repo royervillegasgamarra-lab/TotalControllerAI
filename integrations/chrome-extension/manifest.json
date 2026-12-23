@@ -1,0 +1,30 @@
+{
+  "manifest_version": 3,
+  "name": "TotalControllerAI · Web AI Bridge",
+  "version": "1.0.0",
+  "description": "Connects Gemini Web, AI Studio, ChatGPT, Claude Web, DeepSeek, and Qwen Web to your local TotalControllerAI Rust System-2 MCP engine.",
+  "permissions": ["storage", "clipboardWrite"],
+  "host_permissions": ["http://127.0.0.1/*"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "TotalControllerAI Bridge"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://gemini.google.com/*",
+        "https://aistudio.google.com/*",
+        "https://chatgpt.com/*",
+        "https://chat.openai.com/*",
+        "https://claude.ai/*",
+        "https://chat.deepseek.com/*",
+        "https://chat.qwen.ai/*"
+      ],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

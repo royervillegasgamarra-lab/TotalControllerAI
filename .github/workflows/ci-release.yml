@@ -1,0 +1,132 @@
+name: CI & Cross-Platform Release Build (Windows + Linux)
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  verify-and-build:
+    name: Windows (x64) Verify & Release Build
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Forensic Privacy Audit (Zero Leaks)
+        run: node scripts/privacy-audit.mjs
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Format, Clippy (-D warnings), and Unit Tests
+        working-directory: rust-exoskeleton
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
+
+      - name: Build Optimized Release Binary
+        working-directory: rust-exoskeleton
+        run: cargo build --release -p exo-mcp
+
+      - name: Smoke Test Binary & Installer Dry-Run
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force bin | Out-Null
+          Copy-Item -Force rust-exoskeleton/target/release/totalcontrollerai.exe bin/totalcontrollerai.exe
+          ./bin/totalcontrollerai.exe status
+          ./bin/totalcontrollerai.exe orient
+          ./scripts/install.ps1 -DryRun
+
+      - name: Publish Windows GitHub Release Asset
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            bin/totalcontrollerai.exe
+            integrations/blender-addon/tca_live_bridge.py
+            scripts/install.ps1
+
+  verify-and-build-linux:
+    name: Linux (x64) Verify & Release Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux Native Capture & D-Bus Build Headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libegl-dev \
+            libgl-dev \
+            libdrm-dev \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libxcb1-dev \
+            libxcb-randr0-dev \
+            libxcb-shm0-dev \
+            libxcb-shape0-dev \
+            libxrandr-dev \
+            libdbus-1-dev \
+            libpipewire-0.3-dev \
+            libspa-0.2-dev \
+            libclang-dev \
+            libgbm-dev
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Forensic Privacy Audit (Zero Leaks)
+        run: node scripts/privacy-audit.mjs
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Format, Check, Clippy (-D warnings), and Unit Tests
+        working-directory: rust-exoskeleton
+        run: |
+          cargo fmt --all -- --check
+          cargo check --workspace
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
+
+      - name: Build Optimized Linux Release Binary
+        working-directory: rust-exoskeleton
+        run: cargo build --release -p exo-mcp
+
+      - name: Smoke Test Linux Binary (Headless Safe)
+        run: |
+          mkdir -p bin
+          cp -f rust-exoskeleton/target/release/totalcontrollerai bin/totalcontrollerai-linux-x64
+          chmod +x bin/totalcontrollerai-linux-x64
+          ./bin/totalcontrollerai-linux-x64 status
+          ./bin/totalcontrollerai-linux-x64 orient
+
+      - name: Publish Linux GitHub Release Asset
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            bin/totalcontrollerai-linux-x64
+            scripts/install.sh

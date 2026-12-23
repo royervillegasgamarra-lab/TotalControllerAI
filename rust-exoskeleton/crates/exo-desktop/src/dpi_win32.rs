@@ -1,0 +1,349 @@
+#[cfg(windows)]
+use std::ffi::c_void;
+#[cfg(windows)]
+use std::path::Path;
+#[cfg(windows)]
+use std::sync::OnceLock;
+
+use exo_core::{ExoError, Result};
+use serde::Serialize;
+
+#[cfg(windows)]
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, RECT, WPARAM};
+#[cfg(windows)]
+use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
+#[cfg(windows)]
+use windows::Win32::System::Threading::{
+    OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW,
+};
+#[cfg(windows)]
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+};
+#[cfg(windows)]
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetForegroundWindow, GetSystemMetrics, GetWindowRect, GetWindowTextLengthW,
+    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, OBJID_CLIENT,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SMTO_ABORTIFHUNG,
+    SW_RESTORE, SendMessageTimeoutW, SetForegroundWindow, ShowWindow, WM_GETOBJECT,
+};
+#[cfg(windows)]
+use windows::core::{BOOL, PWSTR};
+
+#[cfg(windows)]
+static DPI_INITIALIZED: OnceLock<bool> = OnceLock::new();
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowBounds {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowInfo {
+    pub hwnd: isize,
+    pub pid: u32,
+    pub process: String,
+    pub title: String,
+    pub active: bool,
+    pub minimized: bool,
+    pub requires_elevation: bool,
+    pub bounds: WindowBounds,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct VirtualScreen {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+/// Activates Per-Monitor DPI Awareness V2 once per process on Windows (no-op returning true on Linux).
+pub fn init_dpi_awareness() -> bool {
+    #[cfg(windows)]
+    {
+        *DPI_INITIALIZED.get_or_init(|| unsafe {
+            SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).is_ok()
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
+pub fn virtual_screen_bounds() -> VirtualScreen {
+    #[cfg(windows)]
+    {
+        init_dpi_awareness();
+        unsafe {
+            VirtualScreen {
+                x: GetSystemMetrics(SM_XVIRTUALSCREEN),
+                y: GetSystemMetrics(SM_YVIRTUALSCREEN),
+                w: GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1),
+                h: GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1),
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(monitors) = xcap::Monitor::all()
+            && !monitors.is_empty()
+        {
+            let mut min_x = i32::MAX;
+            let mut min_y = i32::MAX;
+            let mut max_x = i32::MIN;
+            let mut max_y = i32::MIN;
+            for m in monitors {
+                let mx = m.x().unwrap_or(0);
+                let my = m.y().unwrap_or(0);
+                let mw = m.width().unwrap_or(1920) as i32;
+                let mh = m.height().unwrap_or(1080) as i32;
+                min_x = min_x.min(mx);
+                min_y = min_y.min(my);
+                max_x = max_x.max(mx + mw);
+                max_y = max_y.max(my + mh);
+            }
+            if min_x < max_x && min_y < max_y {
+                return VirtualScreen {
+                    x: min_x,
+                    y: min_y,
+                    w: (max_x - min_x).max(1),
+                    h: (max_y - min_y).max(1),
+                };
+            }
+        }
+        VirtualScreen {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1080,
+        }
+    }
+}
+
+/// Normalizes a physical coordinate into ByteDance UI-TARS `0..1000` range.
+pub fn normalize_coord(value: i32, origin: i32, span: i32) -> i32 {
+    if span <= 0 {
+        return 0;
+    }
+    let ratio = ((value - origin) as f64 / (span as f64)) * 1000.0;
+    ratio.round().clamp(0.0, 1000.0) as i32
+}
+
+#[cfg(windows)]
+fn query_process_meta(pid: u32) -> (String, bool) {
+    unsafe {
+        let Ok(proc_handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return ("protected".to_string(), true);
+        };
+
+        let mut buf = vec![0u16; 512];
+        let mut size = buf.len() as u32;
+        let process_name = if QueryFullProcessImageNameW(
+            proc_handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut size,
+        )
+        .is_ok()
+        {
+            let full = String::from_utf16_lossy(&buf[..size as usize]);
+            Path::new(&full)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or(full)
+        } else {
+            "unknown".to_string()
+        };
+
+        let mut token = HANDLE::default();
+        let elevated = if OpenProcessToken(proc_handle, TOKEN_QUERY, &mut token).is_ok() {
+            let mut elev = TOKEN_ELEVATION::default();
+            let mut out_len = 0u32;
+            let ok = GetTokenInformation(
+                token,
+                TokenElevation,
+                Some((&mut elev as *mut TOKEN_ELEVATION).cast::<c_void>()),
+                std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                &mut out_len,
+            )
+            .is_ok();
+            let _ = CloseHandle(token);
+            ok && elev.TokenIsElevated != 0
+        } else {
+            true
+        };
+
+        let _ = CloseHandle(proc_handle);
+        (process_name, elevated)
+    }
+}
+
+#[cfg(windows)]
+struct EnumCtx {
+    foreground: HWND,
+    windows: Vec<WindowInfo>,
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn enum_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        let len = GetWindowTextLengthW(hwnd);
+        if len <= 0 {
+            return BOOL(1);
+        }
+        let mut buf = vec![0u16; (len as usize) + 1];
+        let copied = GetWindowTextW(hwnd, &mut buf);
+        if copied <= 0 {
+            return BOOL(1);
+        }
+        let title = String::from_utf16_lossy(&buf[..copied as usize])
+            .trim()
+            .to_string();
+        if title.is_empty() {
+            return BOOL(1);
+        }
+
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let mut rect = RECT::default();
+        let _ = GetWindowRect(hwnd, &mut rect);
+        let minimized = IsIconic(hwnd).as_bool() || rect.left <= -25_000 || rect.top <= -25_000;
+        let (process, requires_elevation) = query_process_meta(pid);
+
+        let ctx = &mut *(lparam.0 as *mut EnumCtx);
+        ctx.windows.push(WindowInfo {
+            hwnd: hwnd.0 as isize,
+            pid,
+            process,
+            title,
+            active: hwnd == ctx.foreground,
+            minimized,
+            requires_elevation,
+            bounds: WindowBounds {
+                x: rect.left,
+                y: rect.top,
+                w: (rect.right - rect.left).max(0),
+                h: (rect.bottom - rect.top).max(0),
+            },
+        });
+        BOOL(1)
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn list_windows_win32() -> Vec<WindowInfo> {
+    init_dpi_awareness();
+    let mut ctx = EnumCtx {
+        foreground: unsafe { GetForegroundWindow() },
+        windows: Vec::new(),
+    };
+    unsafe {
+        let _ = EnumWindows(
+            Some(enum_window_proc),
+            LPARAM((&mut ctx as *mut EnumCtx) as isize),
+        );
+    }
+    ctx.windows
+}
+
+pub fn list_windows() -> Vec<WindowInfo> {
+    crate::platform::current_backend().list_windows()
+}
+
+pub fn find_window(title_query: Option<&str>) -> Option<WindowInfo> {
+    let windows = list_windows();
+    let q = title_query.map(str::trim).filter(|s| !s.is_empty());
+    match q {
+        Some(needle) => {
+            let lower = needle.to_ascii_lowercase();
+            windows
+                .into_iter()
+                .find(|w| w.title.to_ascii_lowercase().contains(&lower))
+        }
+        None => windows
+            .iter()
+            .find(|w| w.active)
+            .cloned()
+            .or_else(|| windows.into_iter().next()),
+    }
+}
+
+/// Restores minimized windows and brings the target window to the foreground.
+pub fn focus_window_by_hwnd(hwnd_raw: isize) -> Result<bool> {
+    #[cfg(windows)]
+    {
+        init_dpi_awareness();
+        let hwnd = HWND(hwnd_raw as *mut c_void);
+        unsafe {
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+            let ok = SetForegroundWindow(hwnd).as_bool();
+            if !ok {
+                return Err(ExoError::InvalidInput(
+                    "Windows refused SetForegroundWindow (focus stealing guard or elevated target)"
+                        .to_string(),
+                ));
+            }
+            Ok(true)
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(xdo) = exo_core::config::find_tool_binary(&[], &["xdotool"]) {
+            let st = std::process::Command::new(xdo)
+                .args(["windowactivate", &hwnd_raw.to_string()])
+                .status()?;
+            if st.success() {
+                return Ok(true);
+            }
+        }
+        if let Some(wmctrl) = exo_core::config::find_tool_binary(&[], &["wmctrl"]) {
+            let hex_id = format!("0x{hwnd_raw:x}");
+            let st = std::process::Command::new(wmctrl)
+                .args(["-i", "-a", &hex_id])
+                .status()?;
+            if st.success() {
+                return Ok(true);
+            }
+        }
+        Err(ExoError::NotFound(
+            "Unable to focus window on Linux; install `xdotool` or `wmctrl`.".to_string(),
+        ))
+    }
+}
+
+/// Sends a non-blocking `WM_GETOBJECT` probe to wake dormant Chromium/Electron UIA trees on Windows.
+pub fn wake_chromium_uia(hwnd_raw: isize) {
+    #[cfg(windows)]
+    {
+        let hwnd = HWND(hwnd_raw as *mut c_void);
+        let mut result = 0usize;
+        unsafe {
+            let _ = SendMessageTimeoutW(
+                hwnd,
+                WM_GETOBJECT,
+                WPARAM(0),
+                LPARAM(OBJID_CLIENT.0 as isize),
+                SMTO_ABORTIFHUNG,
+                150,
+                Some(&mut result),
+            );
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd_raw;
+    }
+}

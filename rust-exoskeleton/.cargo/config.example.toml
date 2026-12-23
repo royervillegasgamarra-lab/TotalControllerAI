@@ -1,0 +1,13 @@
+# Optional Cargo build tuning for low-RAM Windows machines (8 GB RAM).
+# Copy to `.cargo/config.toml` and adjust paths if using the x86_64-pc-windows-gnu toolchain.
+
+[build]
+jobs = 2
+
+# Uncomment below ONLY if compiling with `x86_64-pc-windows-gnu` and custom `lld` + `exo-dlltool`:
+# [target.x86_64-pc-windows-gnu]
+# rustflags = [
+#     "-C", "link-arg=-fno-use-linker-plugin",
+#     "-C", "link-arg=-fuse-ld=lld",
+#     "-C", "dlltool=.cargo/tools/exo-dlltool.exe",
+# ]

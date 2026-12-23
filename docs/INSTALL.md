@@ -1,0 +1,213 @@
+# Installation & Connection Guide — TotalControllerAI v3.0
+
+TotalControllerAI ships as a single native Rust binary (`totalcontrollerai.exe` on Windows, `totalcontrollerai` on Linux, `~5.4 MB`, Zero-Tokio, `~7 MB` active RAM) and works across **4 connection modes**:
+
+1. **Local MCP (`stdio`)** — Claude Code, OpenAI Codex CLI, Antigravity, Cursor, VS Code Copilot, Claude Desktop, Gemini CLI.
+2. **Web AI MCP URL (Streamable HTTP + Cloudflare Tunnel)** — Gemini Web Pro, Claude Web, ChatGPT Web Connectors.
+3. **Chrome MV3 Extension (Localhost Only, No Tunnel)** — Gemini Web, Google AI Studio, DeepSeek Web, Qwen Web, ChatGPT Web, Claude Web.
+4. **Universal API Bridge / CLI** — Ollama, OpenAI, DeepSeek API, Qwen, Gemini API, Anthropic API.
+
+---
+
+## 0. Fastest Way — 1-Command Install (No Rust Required)
+
+### Windows 10 / 11 (PowerShell)
+```powershell
+irm https://raw.githubusercontent.com/royervillegasgamarra-lab/TotalControllerAI/main/scripts/install.ps1 | iex
+```
+Or clone locally and run:
+```powershell
+git clone https://github.com/royervillegasgamarra-lab/TotalControllerAI.git C:\TotalControllerAI
+powershell -ExecutionPolicy Bypass -File C:\TotalControllerAI\scripts\install.ps1
+```
+Preview first without making changes:
+```powershell
+powershell -ExecutionPolicy Bypass -File C:\TotalControllerAI\scripts\install.ps1 -DryRun
+```
+
+What `install.ps1` does automatically (saving `.tca.bak` backups before touching any config):
+- Downloads the prebuilt `bin\totalcontrollerai.exe` directly from [GitHub Releases](https://github.com/royervillegasgamarra-lab/TotalControllerAI/releases/latest) (falls back to `cargo build --release -p exo-mcp` if `-BuildFromSource` is passed or offline).
+- Auto-registers **Claude Code, Codex CLI, Antigravity, Gemini CLI, Cursor, Claude Desktop, and VS Code Copilot**.
+- Installs the **Blender Live Socket Addon (`tca_live_bridge.py`)** into all detected Blender 4.x/5.x versions.
+- Downloads `cloudflared.exe`, generates **1-click Web Bridge launchers** (`Start-Web-Bridge-ReadOnly.cmd` & `Start-Web-Bridge-Full.cmd`), adds `tca` / `tca-web` to User `PATH`, and registers `Ctrl+Alt+W`.
+
+### Linux (x64 — X11 / Wayland / Headless)
+```bash
+curl -fsSL https://raw.githubusercontent.com/royervillegasgamarra-lab/TotalControllerAI/main/scripts/install.sh | bash
+```
+- Downloads `totalcontrollerai-linux-x64` from [GitHub Releases](https://github.com/royervillegasgamarra-lab/TotalControllerAI/releases/latest) into `~/.local/bin/totalcontrollerai` (+ `tca` symlink) and auto-registers Claude Code, Codex CLI, Antigravity, Gemini CLI, and Cursor.
+- Optional Linux desktop helpers for desktop control: `tesseract` (OCR), `xdotool` (X11 input) or `ydotool` (Wayland input), `pw-play`/`aplay` (audio). Headless servers automatically no-op the visual orb cleanly.
+
+---
+
+## 1. Build from Source (Windows & Linux)
+
+### Requirements
+- **Rust stable** (`rustup` + `cargo`, Rust Edition 2024)
+- **Node.js >= 20** (for HTTP Web Bridge, CDP browser bridge, benchmarks, and JS/TS oracles — zero external `npm` packages)
+- **Linux build headers** (Ubuntu/Debian): `sudo apt-get install -y pkg-config libegl-dev libgl-dev libdrm-dev libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev libxcb-shape0-dev libxrandr-dev libdbus-1-dev libpipewire-0.3-dev libspa-0.2-dev libclang-dev libgbm-dev`
+- *(Optional)* **Blender 4.x / 5.x** for `tca_3d_studio`
+- *(Optional)* `rg`, `ast-grep`, `fd`, or `codebase-memory-mcp` (note: `tca_code_search` has a built-in pure-Rust fallback so `rg` is no longer required!)
+
+### Compile
+```powershell
+# Windows
+git clone https://github.com/royervillegasgamarra-lab/TotalControllerAI.git C:\TotalControllerAI
+cd C:\TotalControllerAI\rust-exoskeleton
+cargo build --release -p exo-mcp -j 2
+New-Item -ItemType Directory -Force C:\TotalControllerAI\bin | Out-Null
+Copy-Item -Force target\release\totalcontrollerai.exe C:\TotalControllerAI\bin\totalcontrollerai.exe
+C:\TotalControllerAI\bin\totalcontrollerai.exe orient
+```
+```bash
+# Linux
+git clone https://github.com/royervillegasgamarra-lab/TotalControllerAI.git ~/TotalControllerAI
+cd ~/TotalControllerAI/rust-exoskeleton
+cargo build --release -p exo-mcp
+mkdir -p ~/.local/bin
+cp -f target/release/totalcontrollerai ~/.local/bin/totalcontrollerai
+~/.local/bin/totalcontrollerai orient
+```
+
+---
+
+## 2. Local MCP (`stdio`) — All Coding Agents & IDEs
+
+Local `stdio` gives **`0.25 ms`** warm graph localization, **`~7 MB`** active RAM, and all **18 `tca_*` tools** (plus backwards-compatible `exo_*` aliases).
+
+### Claude Code
+```powershell
+# Windows
+claude mcp add totalcontrollerai -e TOTALCONTROLLER_ROOT=C:\TotalControllerAI -- C:\TotalControllerAI\bin\totalcontrollerai.exe mcp
+```
+```bash
+# Linux
+claude mcp add totalcontrollerai -- ~/.local/bin/totalcontrollerai mcp
+```
+Or project `.mcp.json`:
+```json
+{
+  "mcpServers": {
+    "totalcontrollerai": {
+      "command": "C:\\TotalControllerAI\\bin\\totalcontrollerai.exe",
+      "args": ["mcp"],
+      "env": { "TOTALCONTROLLER_ROOT": "C:\\TotalControllerAI" }
+    }
+  }
+}
+```
+
+### OpenAI Codex CLI (`~/.codex/config.toml`)
+```toml
+[mcp_servers.totalcontrollerai]
+command = "C:\\TotalControllerAI\\bin\\totalcontrollerai.exe"
+args = ["mcp"]
+
+[mcp_servers.totalcontrollerai.env]
+TOTALCONTROLLER_ROOT = "C:\\TotalControllerAI"
+```
+
+### Antigravity (`~/.gemini/config/mcp_config.json`)
+```json
+{
+  "mcpServers": {
+    "totalcontrollerai": {
+      "command": "C:\\TotalControllerAI\\bin\\totalcontrollerai.exe",
+      "args": ["mcp"],
+      "env": { "TOTALCONTROLLER_ROOT": "C:\\TotalControllerAI" }
+    }
+  }
+}
+```
+
+### Cursor (`~/.cursor/mcp.json`)
+```json
+{
+  "mcpServers": {
+    "totalcontrollerai": {
+      "command": "C:\\TotalControllerAI\\bin\\totalcontrollerai.exe",
+      "args": ["mcp"],
+      "env": { "TOTALCONTROLLER_ROOT": "C:\\TotalControllerAI" }
+    }
+  }
+}
+```
+
+### VS Code / GitHub Copilot (`.vscode/mcp.json` or `%APPDATA%\Code\User\mcp.json`)
+```json
+{
+  "servers": {
+    "totalcontrollerai": {
+      "type": "stdio",
+      "command": "C:\\TotalControllerAI\\bin\\totalcontrollerai.exe",
+      "args": ["mcp"],
+      "env": { "TOTALCONTROLLER_ROOT": "C:\\TotalControllerAI" }
+    }
+  }
+}
+```
+
+### Claude Desktop (`%APPDATA%\Claude\claude_desktop_config.json`) & Gemini CLI (`~/.gemini/settings.json`)
+```json
+{
+  "mcpServers": {
+    "totalcontrollerai": {
+      "command": "C:\\TotalControllerAI\\bin\\totalcontrollerai.exe",
+      "args": ["mcp"],
+      "env": { "TOTALCONTROLLER_ROOT": "C:\\TotalControllerAI" }
+    }
+  }
+}
+```
+
+---
+
+## 3. Web AI MCP URL — Gemini Web Pro, Claude Web & ChatGPT Connectors
+
+1. Launch the local Streamable HTTP MCP bridge:
+   - **Safe Read-Only (default):** `node C:\TotalControllerAI\integrations\mcp-http-server.mjs --port 3847`
+   - **Full Control:** `node C:\TotalControllerAI\integrations\mcp-http-server.mjs --port 3847 --allow-write`
+   *(Or press `Ctrl+Alt+W` / double-click `Start-Web-Bridge-ReadOnly.cmd` or `Start-Web-Bridge-Full.cmd`.)*
+2. Start the Cloudflare tunnel:
+   ```powershell
+   C:\TotalControllerAI\bin\cloudflared.exe tunnel --url http://127.0.0.1:3847
+   ```
+3. Paste `https://<tunnel>.trycloudflare.com/mcp/<YOUR_SESSION_TOKEN>` into:
+   - **Gemini Web Pro**: `Connectors` → `+ Custom`
+   - **Claude Web**: `Settings` → `Connectors` → `Add custom connector`
+   - **ChatGPT Web**: `Settings` → `Connectors` → Enable `Developer Mode` → `Create`
+
+---
+
+## 4. Chrome MV3 Extension (Localhost Only — No Tunnel Needed)
+
+1. Start `node C:\TotalControllerAI\integrations\mcp-http-server.mjs --port 3847`.
+2. Open `chrome://extensions/` → enable **Developer mode** → **Load unpacked** → select `C:\TotalControllerAI\integrations\chrome-extension`.
+3. Configure port `3847`, workspace, and session token from `memory/.mcp-http-token`.
+
+---
+
+## 5. Free Offline Voice Push-to-Talk & 3D Neural Orb Preview
+
+```powershell
+# Preview the 60 FPS 3D golden holographic Neural Orb cycling through all 8 states
+tca orb-preview --secs 10
+
+# Free offline Windows Speech Push-to-Talk ($0, 0 API keys)
+powershell -ExecutionPolicy Bypass -File C:\TotalControllerAI\integrations\voice-ptt.ps1
+```
+
+---
+
+## 6. Environment Variables Reference
+
+| Variable | Purpose |
+|---|---|
+| `TOTALCONTROLLER_ROOT` | Data root directory (auto-resolved to binary parent / `%LOCALAPPDATA%\TotalControllerAI` on Windows, `$XDG_DATA_HOME/totalcontrollerai` on Linux) |
+| `TOTALCONTROLLER_POLICY` | Set to `unrestricted` for full-autonomy execution (Frozen Evaluator SHA-256, Atomic Rollback, Privacy Guard, and Kill-Switch remain active) |
+| `TOTALCONTROLLER_READONLY_PATHS` | Semicolon-separated list of directories locked as `ReadOnlyCleanRoom` |
+| `TOTALCONTROLLER_ORB` | Set to `0` to disable the 3D Neural Orb overlay |
+| `TOTALCONTROLLER_SOUND` | Set to `0` to disable synthesized holographic audio cues |
+| `TOTALCONTROLLER_BLENDER_BIN` | Explicit path to `blender` / `blender.exe` |
+| `TOTALCONTROLLER_RG_BIN` / `TOTALCONTROLLER_AST_GREP_BIN` / `TOTALCONTROLLER_FD_BIN` / `TOTALCONTROLLER_CBM_BIN` | Optional overrides for external CLI tools |
+| `TCA_HTTP_PORT` / `TCA_HTTP_TOKEN` | Override HTTP bridge port or session token |

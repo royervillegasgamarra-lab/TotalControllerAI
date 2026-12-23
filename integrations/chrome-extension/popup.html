@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <style>
+    body {
+      width: 300px;
+      margin: 0;
+      padding: 14px;
+      background: #0f172a;
+      color: #e2e8f0;
+      font-family: system-ui, -apple-system, Segoe UI, sans-serif;
+      font-size: 13px;
+    }
+    h1 { font-size: 15px; margin: 0 0 10px; color: #38bdf8; }
+    label { display: block; font-size: 11px; color: #94a3b8; margin: 8px 0 3px; }
+    input {
+      width: 100%;
+      box-sizing: border-box;
+      padding: 6px 8px;
+      border-radius: 6px;
+      border: 1px solid #334155;
+      background: #1e293b;
+      color: #f8fafc;
+      font-size: 12px;
+    }
+    button {
+      margin-top: 10px;
+      width: 100%;
+      padding: 8px;
+      border: none;
+      border-radius: 6px;
+      background: #38bdf8;
+      color: #0f172a;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    #status {
+      margin-top: 10px;
+      padding: 8px;
+      border-radius: 6px;
+      background: #1e293b;
+      font-size: 12px;
+      white-space: pre-wrap;
+    }
+  </style>
+</head>
+<body>
+  <h1>TotalControllerAI v1.0</h1>
+  <label for="port">Local Port (mcp-http-server.mjs)</label>
+  <input id="port" type="number" value="3847" />
+  <label for="ws">Active Workspace (ID or absolute path)</label>
+  <input id="ws" type="text" value="engine" placeholder="e.g. engine or C:\Projects\my-app" />
+  <label for="token">Session Bearer Token</label>
+  <input id="token" type="password" placeholder="Paste token from Terminal 1" />
+  <button id="saveBtn">Save & Test Connection</button>
+  <div id="status">Ready. Start mcp-http-server.mjs first.</div>
+  <script src="popup.js"></script>
+</body>
+</html>
