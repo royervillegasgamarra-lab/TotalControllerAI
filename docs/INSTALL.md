@@ -36,7 +36,26 @@ What `install.ps1` does automatically (saving `.tca.bak` backups before touching
 curl -fsSL https://raw.githubusercontent.com/royervillegasgamarra-lab/TotalControllerAI/main/scripts/install.sh | bash
 ```
 - Downloads `totalcontrollerai-linux-x64` from [GitHub Releases](https://github.com/royervillegasgamarra-lab/TotalControllerAI/releases/latest) into `~/.local/bin/totalcontrollerai` (+ `tca` symlink) and auto-registers Claude Code, Codex CLI, Antigravity, Gemini CLI, and Cursor.
-- Optional Linux desktop helpers for desktop control: `tesseract` (OCR), `xdotool` (X11 input) or `ydotool` (Wayland input), `pw-play`/`aplay` (audio). Headless servers automatically no-op the visual orb cleanly.
+- Optional helpers: `xdotool` (X11 input) or `ydotool` (Wayland input), `tesseract` (OCR), `zenity` (asks for your permission), `fontconfig` and any font (the text next to the Orb), `pw-play`/`aplay` (audio).
+
+**What to expect on Linux**
+
+| | X11 | Wayland | No screen |
+|---|---|---|---|
+| **Orb** | Yes | Through XWayland, which most desktops include | Off |
+| **`Esc×2`** | Yes | Only while an X11 program is in front, unless you allow more (below) | — |
+
+- The Orb hides for a moment during screenshots, because Linux cannot leave one window out of them as Windows does.
+- The interactive terminal (`terminal-*`) is for Windows only.
+- When `Esc×2` cannot stop everything, the answer of `tca_screen_act` says so in `emergencyStop`.
+
+To make `Esc×2` work everywhere on Wayland, join the group `input` and log in again:
+
+```bash
+sudo usermod -aG input "$USER"
+```
+
+> **Before you do it:** from then on **every** program you run can read all that you type, passwords included, not only this one. If that is too much, leave it and stop an action by closing the agent. To go back: `sudo gpasswd -d "$USER" input`.
 
 ---
 

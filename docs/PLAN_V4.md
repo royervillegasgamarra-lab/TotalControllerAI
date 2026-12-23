@@ -411,6 +411,8 @@ Sin probar: Blender Live con la ventana abierta, `Esc×2` pulsado físicamente y
 
 **Pendiente de probar**: `Esc×2` pulsado físicamente, el código de Linux, el instalador completo, un servidor LSP real, la cancelación por HTTP, el Orbe en pantallas de alta densidad y con movimiento reducido, y la evaluación congelada de 48 tareas con un modelo real. Sin ella no se puede afirmar cuántos tokens se ahorran por tarea resuelta.
 
+**Después, en Linux**: hasta la 4.0.0 el Orbe se dibujaba en memoria pero no se veía, y `Esc×2` no hacía nada. Ahora hay ventana X11 (también por XWayland) y lectura de la tecla; GitHub lo prueba en una pantalla virtual y con un teclado simulado. Falta verlo en un escritorio Linux real.
+
 ### Métricas de éxito
 
 | Métrica | Hoy | Objetivo |

@@ -173,3 +173,66 @@ fn two_quick_escapes_stop_a_background_action_and_one_does_not() {
     let next = KillSwitch::for_mode(DesktopMode::Background);
     assert!(!next.is_aborted(), "the next action starts clean");
 }
+
+/// A keyboard made with `uinput`, as real for the system as one that is plugged in.
+struct Keyboard(std::fs::File);
+
+impl Keyboard {
+    fn plug_in() -> Self {
+        use std::os::fd::AsRawFd;
+        const SET_EVENT: u32 = 0x4004_5564;
+        const SET_KEY: u32 = 0x4004_5565;
+        const SETUP: u32 = 0x405C_5503;
+        const CREATE: u32 = 0x5501;
+        let device = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/uinput")
+            .expect("uinput");
+        let fd = device.as_raw_fd();
+        let mut setup = [0u8; 92];
+        setup[8..12].copy_from_slice(b"test");
+        unsafe {
+            assert_eq!(libc::ioctl(fd, SET_EVENT as _, 1), 0);
+            assert_eq!(libc::ioctl(fd, SET_KEY as _, 1), 0);
+            assert_eq!(libc::ioctl(fd, SETUP as _, setup.as_ptr()), 0);
+            assert_eq!(libc::ioctl(fd, CREATE as _), 0);
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        Self(device)
+    }
+
+    fn escape(&self) {
+        use std::io::Write;
+        for (kind, code, value) in [(1u16, 1u16, 1i32), (0, 0, 0), (1, 1, 0), (0, 0, 0)] {
+            let mut event = [0u8; size_of::<libc::input_event>()];
+            let at = event.len() - 8;
+            event[at..at + 2].copy_from_slice(&kind.to_ne_bytes());
+            event[at + 2..at + 4].copy_from_slice(&code.to_ne_bytes());
+            event[at + 4..].copy_from_slice(&value.to_ne_bytes());
+            (&self.0).write_all(&event).expect("key");
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs WAYLAND_DISPLAY, /dev/uinput and /dev/input, in a process of its own"]
+fn on_wayland_two_quick_escapes_are_read_from_the_keyboard() {
+    assert!(std::env::var_os("WAYLAND_DISPLAY").is_some());
+    let keyboard = Keyboard::plug_in();
+    let action = KillSwitch::for_mode(DesktopMode::Background);
+    assert_eq!(stop_key_problem(), None);
+    keyboard.escape();
+    std::thread::sleep(Duration::from_millis(900));
+    keyboard.escape();
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(!action.is_aborted(), "too far apart");
+    keyboard.escape();
+    eventually("the action stops", || action.is_aborted());
+}
+
+#[test]
+#[ignore = "needs WAYLAND_DISPLAY and no permission to read the keyboard, in a process of its own"]
+fn on_wayland_without_permission_it_says_so() {
+    let _action = KillSwitch::for_mode(DesktopMode::Background);
+    assert!(stop_key_problem().is_some());
+}

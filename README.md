@@ -181,7 +181,7 @@ Measured on a Windows 11 x64 laptop (8 GB RAM) — full details in [BENCHMARKS.m
 Even when opting into full autonomy (`TOTALCONTROLLER_POLICY=unrestricted`), three deterministic invariants stay enforced in compiled Rust:
 1. **Frozen Evaluator SHA-256 Integrity** — any self-evolution patch touching evaluator scripts or weakening assertions is rejected immediately (`ConstitutionalBlocked`).
 2. **Atomic Transactional Rollback** — any failed write or syntax check restores modified files from SHA-256 checkpoints and deletes newly created files.
-3. **Physical Kill-Switch & Privacy Guard** — `Esc×2` or human mouse opposition (`> 45 px`) immediately aborts desktop actuation (and flashes the orb crimson), while `.env`, private keys, and inline tokens (`Bearer `, `sk-`, `ghp_`, `AIza`, `AKIA`, `xoxb-`) are hard-blocked or redacted.
+3. **Physical Kill-Switch & Privacy Guard** — `Esc×2` or human mouse opposition (`> 45 px`) immediately aborts desktop actuation (and flashes the orb crimson; on Wayland `Esc×2` [needs a permission](docs/INSTALL.md)), while `.env`, private keys, and inline tokens (`Bearer `, `sk-`, `ghp_`, `AIza`, `AKIA`, `xoxb-`) are hard-blocked or redacted.
 
 ---
 
