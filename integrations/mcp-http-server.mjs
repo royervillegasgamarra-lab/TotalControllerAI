@@ -66,50 +66,57 @@ const ALLOWED_ORIGINS = new Set([
   "https://chat.qwen.ai",
 ]);
 
-const WRITE_ONLY_TOOLS = new Set([
-  "tca_code_edit_tx",
-  "tca_code_ast_rewrite",
-  "tca_batch",
-]);
+// Read-only allowlist, mirroring `exo-core/src/policy.rs`. The engine enforces it as well (it is
+// started with TOTALCONTROLLER_READONLY=1); this copy keeps the bridge safe with an older binary.
+// `true` allows every call; otherwise [argument, default, allowed values]. Anything absent is blocked.
+const READ_ONLY_CALLS = {
+  tca_orient: true,
+  tca_code_localize: true,
+  tca_code_map: true,
+  tca_code_impact: true,
+  tca_code_search: true,
+  tca_code_cbm_query: true,
+  tca_code_lsp: true,
+  tca_screen_observe: true,
+  tca_solve: ["mode", "tournament", ["ideate", "blueprint"]],
+  tca_checkpoint: ["action", "list", ["list"]],
+  tca_screen_act: ["mode", "dry-run", ["dry-run", "guide"]],
+  tca_3d_studio: ["mode", "sculpt", ["guide"]],
+  tca_browser: ["op", "tabs", ["tabs", "dom-map", "screenshot"]],
+  tca_sys_and_memory: [
+    "domain",
+    "health",
+    [
+      "health",
+      "ports",
+      "processes",
+      "telemetry",
+      "workspaces",
+      "scan-projects",
+      "memory-list",
+      "memory-search",
+      "graph-query",
+    ],
+  ],
+};
 
-function isBlockedInReadOnly(toolName, toolArgs = {}) {
-  if (ALLOW_WRITE) return false;
-  if (WRITE_ONLY_TOOLS.has(toolName)) return true;
-  if (toolName === "tca_solve") {
-    const mode = String(toolArgs?.mode || "tournament").toLowerCase();
-    return mode !== "ideate" && mode !== "blueprint";
-  }
-  if (toolName === "tca_code_verify") {
-    const profile = String(toolArgs?.profile || "standard").toLowerCase();
-    return profile === "mutate" || Boolean(toolArgs?.fix);
-  }
-  if (toolName === "tca_checkpoint") {
-    const action = String(toolArgs?.action || "list").toLowerCase();
-    return action !== "list";
-  }
-  if (toolName === "tca_screen_act") {
-    const mode = String(toolArgs?.mode || "dry-run").toLowerCase();
-    return mode !== "dry-run" && mode !== "guide";
-  }
-  if (toolName === "tca_3d_studio") {
-    const mode = String(toolArgs?.mode || "sculpt").toLowerCase();
-    return mode !== "inspect" && mode !== "guide";
-  }
-  if (toolName === "tca_browser") {
-    const op = String(toolArgs?.op || "tabs").toLowerCase();
-    return op !== "tabs" && op !== "dom-map" && op !== "screenshot";
-  }
-  if (toolName === "tca_sys_and_memory") {
-    const domain = String(toolArgs?.domain || "").toLowerCase();
-    return (
-      domain === "memory-add" ||
-      domain === "memory-compact" ||
-      domain === "graph-upsert" ||
-      domain === "exec"
-    );
-  }
-  return false;
+function readOnlyRule(toolName) {
+  const canonical = String(toolName ?? "").replace(/^exo_/, "tca_");
+  return Object.hasOwn(READ_ONLY_CALLS, canonical) ? READ_ONLY_CALLS[canonical] : undefined;
 }
+
+function isBlockedInReadOnly(toolName, toolArgs) {
+  if (ALLOW_WRITE) return false;
+  const rule = readOnlyRule(toolName);
+  if (rule === undefined) return true;
+  if (rule === true) return false;
+  const [key, fallback, allowed] = rule;
+  const raw = toolArgs?.[key];
+  // The engine ignores non-string values and applies the default, so do the same here.
+  return !allowed.includes((typeof raw === "string" ? raw : fallback).toLowerCase());
+}
+
+const isToolVisible = (tool) => ALLOW_WRITE || readOnlyRule(tool.name) !== undefined;
 
 function safeTokenEquals(a, b) {
   if (typeof a !== "string" || typeof b !== "string") return false;
@@ -190,7 +197,9 @@ function sendJson(res, status, payload, extraHeaders = {}) {
   res.end(body);
 }
 
-const exoClient = new ExoskeletonMcpClient();
+const exoClient = new ExoskeletonMcpClient(undefined, {
+  TOTALCONTROLLER_READONLY: ALLOW_WRITE ? "0" : "1",
+});
 const initInfo = await exoClient.connect();
 const allTools = await exoClient.listTools();
 
@@ -240,9 +249,7 @@ async function handleJsonRpc(msg) {
   }
 
   if (method === "tools/list") {
-    const tools = ALLOW_WRITE
-      ? allTools
-      : allTools.filter((t) => !WRITE_ONLY_TOOLS.has(t.name));
+    const tools = allTools.filter(isToolVisible);
     return { jsonrpc: "2.0", id, result: { tools } };
   }
 
@@ -286,9 +293,7 @@ async function handleJsonRpc(msg) {
 
 async function buildWebInjectionPrompt(ws) {
   const orient = await serialized(() => exoClient.callTool("tca_orient", { ws }));
-  const visibleTools = ALLOW_WRITE
-    ? allTools
-    : allTools.filter((t) => !WRITE_ONLY_TOOLS.has(t.name));
+  const visibleTools = allTools.filter(isToolVisible);
   const toolNames = visibleTools.map((t) => `- ${t.name}: ${t.description.slice(0, 110)}`).join("\n");
 
   return [
@@ -357,9 +362,7 @@ const server = createServer(async (req, res) => {
       engine: `${initInfo?.serverInfo?.name}/${initInfo?.serverInfo?.version}`,
       protocolVersion: initInfo?.protocolVersion,
       mode: ALLOW_WRITE ? "allow-write" : "read-only",
-      toolsCount: ALLOW_WRITE
-        ? allTools.length
-        : allTools.filter((t) => !WRITE_ONLY_TOOLS.has(t.name)).length,
+      toolsCount: allTools.filter(isToolVisible).length,
       totalCatalogTools: allTools.length,
     });
     return;

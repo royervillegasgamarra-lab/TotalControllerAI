@@ -1,5 +1,7 @@
 mod catalog;
 mod mcp_server;
+#[cfg(test)]
+mod regression_tests;
 
 use std::collections::HashMap;
 use std::fs;
@@ -11,7 +13,8 @@ use exo_code::edit_tx::{
     FileEditOp, apply_transactional_edits, apply_transactional_edits_with_governance,
 };
 use exo_code::graph::{
-    RepoHub, analyze_impact_cached, build_pagerank_repomap_cached, localize_code_ego_graph,
+    RepoHub, analyze_impact_cached, build_pagerank_repomap_cached, invalidate_ram_graph_cache,
+    localize_code_ego_graph,
 };
 use exo_code::lsp::{LspQueryOptions, query_symbolic_lsp};
 use exo_code::oracles::run_governed_command;
@@ -24,7 +27,10 @@ use exo_code::solve::{
 use exo_code::studio3d::{Studio3dMode, Studio3dOptions, run_studio_3d};
 use exo_code::tools::{code_ast_rewrite, code_search, query_codebase_memory};
 use exo_code::verify::{VerifyOptions, VerifyProfile, run_verify_pipeline};
-use exo_core::checkpoint::{create_checkpoint, list_checkpoints, restore_checkpoint};
+use exo_core::checkpoint::{
+    create_checkpoint, list_checkpoints, load_checkpoint_manifest, restore_checkpoint,
+    rollback_transaction,
+};
 use exo_core::config::{ControlPaths, ExternalToolInventory, discover_external_tools};
 use exo_core::git_info::{RepoGitSnapshot, inspect_git_repo};
 use exo_core::governance::{DEFAULT_LLM_BUDGET_BYTES, PolicyTier, enforce_json_budget};
@@ -32,6 +38,7 @@ use exo_core::memory::{
     GraphEdge, Lesson, add_lesson, compact_memory, list_lessons, load_graph, query_knowledge_graph,
     search_lessons, upsert_graph_knowledge,
 };
+use exo_core::policy::{authorize, canonical_tool_name};
 use exo_core::privacy::check_path_privacy;
 use exo_core::telemetry::{SixClockEvent, read_recent_telemetry, record_six_clock};
 use exo_core::trajectories::{CompiledMacro, load_compiled_macros};
@@ -504,12 +511,19 @@ fn run_batch_pipeline(
     let verify_report = run_verify_pipeline(workspace, &verify_opts);
 
     let mut rolled_back = false;
-    if !verify_report.ok
-        && rollback_on_verify_fail
-        && let Some(ref id) = cp_id
-    {
-        let _ = restore_checkpoint(paths, id);
-        rolled_back = true;
+    let mut rollback_error = None;
+    if !verify_report.ok && rollback_on_verify_fail {
+        let undone = match cp_id {
+            Some(ref id) => rollback_transaction(paths, id).map(|_| ()),
+            None => Err(exo_core::ExoError::NotFound(
+                "the edit reported no checkpoint".to_string(),
+            )),
+        };
+        invalidate_ram_graph_cache(Path::new(&workspace.path));
+        match undone {
+            Ok(()) => rolled_back = true,
+            Err(err) => rollback_error = Some(err.to_string()),
+        }
     }
 
     let total_ms = t0.elapsed().as_millis() as u64;
@@ -523,13 +537,26 @@ fn run_batch_pipeline(
     }));
     record_six_clock(paths, &ev);
 
-    Ok(json!({
+    let mut out = json!({
         "ok": verify_report.ok,
         "rolledBack": rolled_back,
         "totalMs": total_ms,
         "edit": edit_report,
         "verify": verify_report,
-    }))
+    });
+    if let Some(err) = rollback_error {
+        out["rollbackError"] = json!(err);
+    }
+    Ok(out)
+}
+
+/// Restores a checkpoint unless its workspace is governed as read-only.
+fn restore_checkpoint_governed(paths: &ControlPaths, id: &str) -> exo_core::Result<Value> {
+    let manifest = load_checkpoint_manifest(paths, id)?;
+    let ws = resolve_workspace(paths, Some(&manifest.base_dir))?;
+    ws.policy_tier
+        .ensure_mutable(&ws.id, "tca_checkpoint(restore)", false)?;
+    Ok(serde_json::to_value(restore_checkpoint(paths, id)?)?)
 }
 
 /// Unified MCP `tools/call` handler supporting all 14 v3 tools + v2 aliases (`exo_sys_inspect`, `exo_memory`).
@@ -540,10 +567,8 @@ pub(crate) fn handle_mcp_tool_call(
 ) -> exo_core::Result<Value> {
     let ws_arg = args.get("ws").and_then(Value::as_str);
 
-    let canonical_tool = tool_name
-        .strip_prefix("exo_")
-        .map(|s| format!("tca_{s}"))
-        .unwrap_or_else(|| tool_name.to_string());
+    let canonical_tool = canonical_tool_name(tool_name);
+    authorize(paths.read_only, &canonical_tool, args)?;
     match canonical_tool.as_str() {
         "tca_orient" => run_orient(paths, ws_arg),
 
@@ -776,6 +801,10 @@ pub(crate) fn handle_mcp_tool_call(
                     .and_then(Value::as_u64)
                     .map(|v| v as usize),
             };
+            if opts.fix {
+                ws.policy_tier
+                    .ensure_mutable(&ws.id, "tca_code_verify(fix)", false)?;
+            }
             let report = run_verify_pipeline(&ws, &opts);
             let mut ev = SixClockEvent::now("tca_code_verify");
             ev.feedback_ms = Some(report.total_ms);
@@ -978,7 +1007,7 @@ pub(crate) fn handle_mcp_tool_call(
                 "list" => Ok(serde_json::to_value(list_checkpoints(paths)?)?),
                 "restore" => {
                     let id = args.get("id").and_then(Value::as_str).unwrap_or("");
-                    Ok(serde_json::to_value(restore_checkpoint(paths, id)?)?)
+                    restore_checkpoint_governed(paths, id)
                 }
                 other => Err(exo_core::ExoError::InvalidInput(format!(
                     "Invalid checkpoint action '{other}'"
@@ -1442,7 +1471,9 @@ pub(crate) fn handle_mcp_tool_call(
                 prefer_external_lsp: args
                     .get("preferExternalLsp")
                     .and_then(Value::as_bool)
-                    .unwrap_or(true),
+                    .unwrap_or(true)
+                    // An external language server runs build scripts and project plugins.
+                    && !paths.read_only,
             };
             let rep = query_symbolic_lsp(&ws, &opts, Some(&paths.ast_cache_dir))?;
             let mut ev = SixClockEvent::now("tca_code_lsp");
@@ -2086,11 +2117,11 @@ fn dispatch(
                     ));
                 }
                 let t0 = Instant::now();
-                let report = restore_checkpoint(paths, id)?;
+                let report = restore_checkpoint_governed(paths, id)?;
                 let mut ev = SixClockEvent::now("checkpoint.restore");
                 ev.dispatch_ms = Some(t0.elapsed().as_millis() as u64);
                 record_six_clock(paths, &ev);
-                Ok(serde_json::to_value(report)?)
+                Ok(report)
             }
             _ => Err(exo_core::ExoError::InvalidInput(
                 "Usage: checkpoint <create|list|restore>".to_string(),
@@ -2432,7 +2463,7 @@ mod tests {
                         "ws": "demo-ts",
                         "profile": "falsify",
                         "files": ["calc.ts"],
-                        "targetExpr": "x === 99",
+                        "targetExpr": "() => x === 99",
                         "iterations": 16
                     }
                 }

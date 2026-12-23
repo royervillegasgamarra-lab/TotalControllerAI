@@ -476,7 +476,7 @@ dependencies = [
 
 [[package]]
 name = "exo-code"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "chrono",
  "exo-core",
@@ -492,7 +492,7 @@ dependencies = [
 
 [[package]]
 name = "exo-core"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "chrono",
  "serde",
@@ -503,7 +503,7 @@ dependencies = [
 
 [[package]]
 name = "exo-desktop"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "chrono",
  "exo-core",
@@ -518,7 +518,7 @@ dependencies = [
 
 [[package]]
 name = "exo-mcp"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "exo-code",
  "exo-core",
@@ -530,7 +530,7 @@ dependencies = [
 
 [[package]]
 name = "exo-system"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "exo-core",
  "libc",

@@ -5,6 +5,7 @@ pub mod config;
 pub mod git_info;
 pub mod governance;
 pub mod memory;
+pub mod policy;
 pub mod privacy;
 pub mod telemetry;
 pub mod trajectories;

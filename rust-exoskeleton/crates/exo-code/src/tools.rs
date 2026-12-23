@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use exo_core::checkpoint::{create_checkpoint, restore_checkpoint};
+use exo_core::checkpoint::{create_checkpoint, rollback_transaction};
 use exo_core::config::{ControlPaths, discover_external_tools, normalize_rel_path};
 use exo_core::git_info::run_git;
 use exo_core::governance::compute_intent_digest;
@@ -638,7 +638,7 @@ pub fn code_ast_rewrite(
                     if let Some(v) = check
                         && !v.valid
                     {
-                        let _ = restore_checkpoint(paths, &cp_id);
+                        rollback_transaction(paths, &cp_id)?;
                         return Err(ExoError::InvalidInput(format!(
                             "AST rewrite broke syntax in {rel} (rolled back checkpoint {cp_id}): {}",
                             v.errors.join("; ")
@@ -660,7 +660,7 @@ pub fn code_ast_rewrite(
             })
         }
         Ok(res) => {
-            let _ = restore_checkpoint(paths, &cp_id);
+            rollback_transaction(paths, &cp_id)?;
             let stderr = redact_secrets(&String::from_utf8_lossy(&res.stderr));
             Err(ExoError::InvalidInput(format!(
                 "ast-grep apply failed (rolled back): {}",
@@ -668,7 +668,7 @@ pub fn code_ast_rewrite(
             )))
         }
         Err(err) => {
-            let _ = restore_checkpoint(paths, &cp_id);
+            rollback_transaction(paths, &cp_id)?;
             Err(ExoError::Io(err))
         }
     }

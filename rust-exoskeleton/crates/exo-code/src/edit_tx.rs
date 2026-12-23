@@ -1,8 +1,8 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use exo_core::checkpoint::{create_checkpoint, restore_checkpoint};
+use exo_core::checkpoint::{create_checkpoint, rollback_transaction};
 use exo_core::config::{ControlPaths, normalize_rel_path};
 use exo_core::governance::verify_intent_digest;
 use exo_core::privacy::is_sensitive_path;
@@ -148,6 +148,25 @@ fn validate_supported_syntax(abs: &Path, text: &str) -> (bool, SyntaxValidation)
     )
 }
 
+/// `Cargo.lock` files that cargo may rewrite while verifying these edits; without them in the
+/// checkpoint, undoing a `Cargo.toml` change would leave a stale lockfile behind.
+fn cargo_lockfiles_for(repo: &Path, touched: &[String]) -> Vec<String> {
+    let mut locks = BTreeSet::new();
+    for rel in touched {
+        let path = Path::new(rel);
+        let is_rust = path.extension().is_some_and(|e| e == "rs")
+            || path.file_name().is_some_and(|n| n == "Cargo.toml");
+        if is_rust {
+            for dir in path.ancestors().skip(1) {
+                if repo.join(dir).join("Cargo.toml").is_file() {
+                    locks.insert(normalize_rel_path(&dir.join("Cargo.lock")));
+                }
+            }
+        }
+    }
+    locks.into_iter().collect()
+}
+
 struct SymbolReplaceOutcome {
     next_lf: String,
     public_signature_changed: bool,
@@ -258,7 +277,6 @@ pub fn apply_transactional_edits_with_governance(
     let mut per_file_callers: HashMap<String, Vec<String>> = HashMap::new();
     let mut warnings: Vec<String> = Vec::new();
     let mut touched_order: BTreeSet<String> = BTreeSet::new();
-    let mut created_files: HashSet<String> = HashSet::new();
 
     for op in ops {
         if op.expected_replacements == 0 {
@@ -303,7 +321,6 @@ pub fn apply_transactional_edits_with_governance(
                 staged_paths.insert(rel_str.clone(), abs);
                 *per_file_counts.entry(rel_str.clone()).or_insert(0) += 1;
                 per_file_strategy.insert(rel_str.clone(), "created-new-file");
-                created_files.insert(rel_str.clone());
                 touched_order.insert(rel_str);
                 continue;
             }
@@ -446,24 +463,17 @@ pub fn apply_transactional_edits_with_governance(
         });
     }
 
-    let existing_for_cp: Vec<String> = touched_vec
-        .iter()
-        .filter(|rel| !created_files.contains(*rel))
-        .cloned()
-        .collect();
-    let cp_id = if !existing_for_cp.is_empty() {
-        Some(create_checkpoint(paths, &repo_canon, label, &existing_for_cp)?.id)
-    } else {
-        None
-    };
+    // Created files go into the checkpoint too (as "did not exist"), so undoing it removes them.
+    let mut checkpoint_files = touched_vec.clone();
+    checkpoint_files.extend(cargo_lockfiles_for(&repo_canon, &touched_vec));
+    let cp_id = create_checkpoint(paths, &repo_canon, label, &checkpoint_files)?.id;
 
-    let mut written_created_paths: Vec<PathBuf> = Vec::new();
-    let rollback_all = |cp_id: &Option<String>, created_written: &[PathBuf]| {
-        if let Some(id) = cp_id {
-            let _ = restore_checkpoint(paths, id);
-        }
-        for created_abs in created_written {
-            let _ = fs::remove_file(created_abs);
+    let abort = |reason: String| -> ExoError {
+        match rollback_transaction(paths, &cp_id) {
+            Ok(_) => ExoError::InvalidInput(format!("{reason} (rolled back)")),
+            Err(err) => ExoError::IntegrityMismatch(format!(
+                "{reason}; ROLLBACK FAILED, the workspace may hold partial edits: {err}"
+            )),
         }
     };
 
@@ -473,22 +483,16 @@ pub fn apply_transactional_edits_with_governance(
         if let Some(parent) = abs.parent()
             && let Err(err) = fs::create_dir_all(parent)
         {
-            rollback_all(&cp_id, &written_created_paths);
-            return Err(ExoError::Io(err));
+            return Err(abort(format!("Cannot create directory for {rel}: {err}")));
         }
         if let Err(err) = fs::write(abs, content) {
-            rollback_all(&cp_id, &written_created_paths);
-            return Err(ExoError::Io(err));
-        }
-        if created_files.contains(rel) {
-            written_created_paths.push(abs.clone());
+            return Err(abort(format!("Cannot write {rel}: {err}")));
         }
         let on_disk = fs::read_to_string(abs).unwrap_or_default();
         let (syntax_checked, check) = validate_supported_syntax(abs, &on_disk);
         if syntax_checked && !check.valid {
-            rollback_all(&cp_id, &written_created_paths);
-            return Err(ExoError::InvalidInput(format!(
-                "Post-write syntax error in {rel} (rolled back): {}",
+            return Err(abort(format!(
+                "Post-write syntax error in {rel}: {}",
                 check.errors.join("; ")
             )));
         }
@@ -501,7 +505,7 @@ pub fn apply_transactional_edits_with_governance(
         applied: true,
         files_touched: touched_vec.len(),
         intent_digest,
-        checkpoint_id: cp_id,
+        checkpoint_id: Some(cp_id),
         edits: summaries,
         warnings,
     })

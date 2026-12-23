@@ -4,6 +4,7 @@ use exo_core::config::ControlPaths;
 use exo_core::governance::{
     DEFAULT_LLM_BUDGET_BYTES, EXTENDED_LLM_BUDGET_BYTES, enforce_json_budget,
 };
+use exo_core::policy::canonical_tool_name;
 use exo_core::trajectories::record_mcp_trajectory_and_reflect;
 use serde_json::{Value, json};
 
@@ -177,15 +178,8 @@ pub fn process_mcp_message(paths: &ControlPaths, msg: &Value) -> Option<Value> {
                 .cloned()
                 .unwrap_or_else(|| json!({}));
             let budget = if matches!(
-                name,
-                "tca_code_map"
-                    | "tca_code_verify"
-                    | "tca_batch"
-                    | "tca_solve"
-                    | "exo_code_map"
-                    | "exo_code_verify"
-                    | "exo_batch"
-                    | "exo_solve"
+                canonical_tool_name(name).as_str(),
+                "tca_code_map" | "tca_code_verify" | "tca_batch" | "tca_solve"
             ) {
                 EXTENDED_LLM_BUDGET_BYTES
             } else {
@@ -317,7 +311,8 @@ pub fn process_mcp_message(paths: &ControlPaths, msg: &Value) -> Option<Value> {
                         id,
                         json!({
                             "content": content,
-                            "isError": false,
+                            // The tool ran, but what it was asked to do failed.
+                            "isError": !is_ok,
                         }),
                     ))
                 }

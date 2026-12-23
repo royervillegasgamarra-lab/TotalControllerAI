@@ -32,6 +32,8 @@ pub struct ControlPaths {
     pub lessons_file: PathBuf,
     pub telemetry_file: PathBuf,
     pub user_home: PathBuf,
+    /// Refuse every tool call that is not a plain read (`TOTALCONTROLLER_READONLY=1`).
+    pub read_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -46,6 +48,18 @@ pub struct ExternalToolInventory {
 
 impl ControlPaths {
     pub fn from_env() -> Self {
+        Self {
+            read_only: env::var("TOTALCONTROLLER_READONLY").is_ok_and(|v| {
+                !matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "" | "0" | "false" | "off" | "no"
+                )
+            }),
+            ..Self::locate_root()
+        }
+    }
+
+    fn locate_root() -> Self {
         if let Ok(root) = env::var("TOTALCONTROLLER_ROOT")
             && !root.trim().is_empty()
         {
@@ -82,6 +96,7 @@ impl ControlPaths {
             memory_dir,
             control_root: root,
             user_home,
+            read_only: false,
         }
     }
 }

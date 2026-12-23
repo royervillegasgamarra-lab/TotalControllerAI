@@ -3,6 +3,7 @@
 //! `ast-grep`, `codebase-memory-mcp`), CRLF-safe transactional editing (`edit_tx`), RAM-guarded gates,
 //! and iterative 3D Blender sculpting (`studio3d`).
 
+pub mod diagnostics;
 pub mod edit_tx;
 pub mod graph;
 pub mod lsp;
