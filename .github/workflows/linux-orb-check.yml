@@ -29,4 +29,4 @@ jobs:
           export WAYLAND_DISPLAY=wayland-test
           cargo test -p exo-desktop -- --ignored on_wayland_without
           sudo modprobe uinput
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="sudo -E" cargo test -p exo-desktop -- --ignored on_wayland_two
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="sudo env WAYLAND_DISPLAY=wayland-test" cargo test -p exo-desktop -- --ignored on_wayland_two
