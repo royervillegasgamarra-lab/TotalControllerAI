@@ -5,11 +5,16 @@ use std::time::Instant;
 
 use exo_core::config::{ControlPaths, normalize_rel_path};
 use exo_core::git_info::{find_git_root, run_git, sha256_file};
+use exo_core::privacy::elide_middle;
 use exo_core::workspaces::Workspace;
 use exo_system::{HeavyTaskLock, RamAdmissionMode, check_ram_admission};
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::diagnostics::{
+    Diagnostic, parse_eslint, parse_libtest, parse_mypy, parse_pytest, parse_ruff, parse_rustc,
+    parse_tsc, parse_vitest,
+};
 use crate::graph::{
     build_import_graph_cached, collect_transitive_tests, detect_boundary_violations, is_test_rel,
 };
@@ -73,16 +78,6 @@ pub struct VerifyOptions {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct TscDiagnostic {
-    pub file: String,
-    pub line: usize,
-    pub col: usize,
-    pub code: String,
-    pub message: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct VerifyStepResult {
     pub step: String,
     pub ok: bool,
@@ -93,7 +88,7 @@ pub struct VerifyStepResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_count: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub diagnostics: Option<Vec<TscDiagnostic>>,
+    pub diagnostics: Option<Vec<Diagnostic>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub suites: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -129,6 +124,57 @@ struct CmdRun {
     stderr: String,
 }
 
+const STEP_TIMED_OUT: i32 = -124;
+/// Raw output attached to a failed step when its diagnostics do not tell the whole story.
+const MAX_DETAIL_BYTES: usize = 6_000;
+
+impl CmdRun {
+    fn combined(&self) -> String {
+        format!("{}\n{}", self.stdout, self.stderr)
+            .trim()
+            .to_string()
+    }
+}
+
+impl VerifyStepResult {
+    /// Attaches what went wrong. Raw output is added only when no parser could locate every
+    /// failure, so nothing is lost and nothing is sent twice.
+    fn with_failure(mut self, run: &CmdRun, mut found: Vec<Diagnostic>) -> Self {
+        if run.ok {
+            return self;
+        }
+        if found.is_empty()
+            || run.exit_code == STEP_TIMED_OUT
+            || found.iter().any(|d| d.file.is_none())
+        {
+            self.detail = Some(elide_middle(&run.combined(), MAX_DETAIL_BYTES).0);
+        }
+        if run.exit_code == STEP_TIMED_OUT {
+            let first = run.stderr.lines().next().unwrap_or("Step timed out");
+            found.insert(0, Diagnostic::new(first));
+        }
+        if !found.is_empty() {
+            self.error_count = Some(found.len());
+            self.diagnostics = Some(found);
+        }
+        self
+    }
+
+    /// Short reason for scoreboards: the first located failures, else whatever the step reported.
+    pub fn failure_brief(&self) -> String {
+        if let Some(found) = self.diagnostics.as_ref().filter(|d| !d.is_empty()) {
+            let shown: Vec<String> = found.iter().take(3).map(Diagnostic::brief).collect();
+            return shown.join("; ");
+        }
+        let text = self
+            .detail
+            .clone()
+            .or_else(|| self.summary.as_ref().map(|s| s.join("; ")))
+            .unwrap_or_else(|| "failed".to_string());
+        elide_middle(&text, 600).0
+    }
+}
+
 fn verify_step_timeout_ms() -> u64 {
     std::env::var("TOTALCONTROLLER_VERIFY_TIMEOUT_MS")
         .ok()
@@ -153,7 +199,11 @@ fn run_step_cmd_timeout(program: &Path, args: &[String], cwd: &Path, timeout_ms:
     };
     CmdRun {
         ok: out.ok,
-        exit_code: if out.timed_out { -124 } else { out.exit_code },
+        exit_code: if out.timed_out {
+            STEP_TIMED_OUT
+        } else {
+            out.exit_code
+        },
         ms: out.ms,
         stdout: out.stdout,
         stderr,
@@ -209,36 +259,6 @@ fn resolve_cargo_exe() -> PathBuf {
 fn resolve_repo_bin(repo: &Path, rel_bin: &str) -> Option<PathBuf> {
     let full = repo.join("node_modules").join(rel_bin);
     full.is_file().then_some(full)
-}
-
-fn parse_tsc_diagnostics(output: &str) -> Vec<TscDiagnostic> {
-    let mut out = Vec::new();
-    for line in output.lines() {
-        let trimmed = line.trim();
-        let Some((head, rest)) = trimmed.split_once("): error ") else {
-            continue;
-        };
-        let Some((file_part, pos_part)) = head.rsplit_once('(') else {
-            continue;
-        };
-        let Some((line_s, col_s)) = pos_part.split_once(',') else {
-            continue;
-        };
-        let Some((code_s, msg_s)) = rest.split_once(": ") else {
-            continue;
-        };
-        let (Ok(line_n), Ok(col_n)) = (line_s.parse::<usize>(), col_s.parse::<usize>()) else {
-            continue;
-        };
-        out.push(TscDiagnostic {
-            file: file_part.replace('\\', "/"),
-            line: line_n,
-            col: col_n,
-            code: code_s.trim().to_string(),
-            message: msg_s.trim().to_string(),
-        });
-    }
-    out
 }
 
 fn collect_changed_files(repo: &Path) -> Vec<String> {
@@ -301,40 +321,41 @@ fn run_python_verify(
             .rev()
             .map(ToString::to_string)
             .collect();
-        steps.push(VerifyStepResult {
-            step: "python-architecture".to_string(),
-            ok: r.ok,
-            exit_code: r.exit_code,
-            ms: r.ms,
-            files_checked: None,
-            error_count: None,
-            diagnostics: None,
-            suites: None,
-            summary: (!tail.is_empty()).then_some(tail),
-            detail: (!r.ok).then(|| {
-                format!("{}\n{}", r.stdout, r.stderr)
-                    .chars()
-                    .take(1000)
-                    .collect()
-            }),
-        });
+        steps.push(
+            VerifyStepResult {
+                step: "python-architecture".to_string(),
+                ok: r.ok,
+                exit_code: r.exit_code,
+                ms: r.ms,
+                files_checked: None,
+                error_count: None,
+                diagnostics: None,
+                suites: None,
+                summary: (!tail.is_empty()).then_some(tail),
+                detail: None,
+            }
+            .with_failure(&r, Vec::new()),
+        );
     }
 
     let venv_ruff = repo.join(".venv").join("Scripts").join("ruff.exe");
     if !opts.skip_lint && venv_ruff.is_file() {
         let r = run_step_cmd(&venv_ruff, &["check".to_string(), ".".to_string()], repo);
-        steps.push(VerifyStepResult {
-            step: "ruff".to_string(),
-            ok: r.ok,
-            exit_code: r.exit_code,
-            ms: r.ms,
-            files_checked: None,
-            error_count: None,
-            diagnostics: None,
-            suites: None,
-            summary: None,
-            detail: (!r.ok).then(|| r.stdout.chars().take(1000).collect()),
-        });
+        steps.push(
+            VerifyStepResult {
+                step: "ruff".to_string(),
+                ok: r.ok,
+                exit_code: r.exit_code,
+                ms: r.ms,
+                files_checked: None,
+                error_count: None,
+                diagnostics: None,
+                suites: None,
+                summary: None,
+                detail: None,
+            }
+            .with_failure(&r, parse_ruff(&r.stdout)),
+        );
     }
 
     if !opts.skip_tsc && !degraded_for_ram && repo.join("src").is_dir() {
@@ -343,36 +364,44 @@ fn run_python_verify(
             &["-m".to_string(), "mypy".to_string(), "src".to_string()],
             repo,
         );
-        steps.push(VerifyStepResult {
-            step: "mypy".to_string(),
-            ok: r.ok,
-            exit_code: r.exit_code,
-            ms: r.ms,
-            files_checked: None,
-            error_count: None,
-            diagnostics: None,
-            suites: None,
-            summary: None,
-            detail: (!r.ok).then(|| r.stdout.chars().take(1000).collect()),
-        });
+        steps.push(
+            VerifyStepResult {
+                step: "mypy".to_string(),
+                ok: r.ok,
+                exit_code: r.exit_code,
+                ms: r.ms,
+                files_checked: None,
+                error_count: None,
+                diagnostics: None,
+                suites: None,
+                summary: None,
+                detail: None,
+            }
+            .with_failure(&r, parse_mypy(&r.stdout)),
+        );
     }
 
     if !opts.tests.is_empty() && !degraded_for_ram {
         let mut args = vec!["-m".to_string(), "pytest".to_string(), "-q".to_string()];
+        // Compact tracebacks that still carry every location, whatever the project configures.
+        args.extend(["--tb=short", "--color=no", "-rfE"].map(String::from));
         args.extend(opts.tests.iter().cloned());
         let r = run_step_cmd(&py_bin, &args, repo);
-        steps.push(VerifyStepResult {
-            step: "pytest".to_string(),
-            ok: r.ok,
-            exit_code: r.exit_code,
-            ms: r.ms,
-            files_checked: None,
-            error_count: None,
-            diagnostics: None,
-            suites: Some(opts.tests.clone()),
-            summary: None,
-            detail: (!r.ok).then(|| r.stdout.chars().take(1000).collect()),
-        });
+        steps.push(
+            VerifyStepResult {
+                step: "pytest".to_string(),
+                ok: r.ok,
+                exit_code: r.exit_code,
+                ms: r.ms,
+                files_checked: None,
+                error_count: None,
+                diagnostics: None,
+                suites: Some(opts.tests.clone()),
+                summary: None,
+                detail: None,
+            }
+            .with_failure(&r, parse_pytest(&r.stdout)),
+        );
     }
 }
 
@@ -480,23 +509,21 @@ fn run_rust_verify(
             ]
         };
         let r = run_step_cmd_timeout(&cargo_bin, &args, repo, step_timeout.min(30_000));
-        steps.push(VerifyStepResult {
-            step: "cargo-fmt".to_string(),
-            ok: r.ok,
-            exit_code: r.exit_code,
-            ms: r.ms,
-            files_checked: None,
-            error_count: None,
-            diagnostics: None,
-            suites: None,
-            summary: None,
-            detail: (!r.ok).then(|| {
-                format!("{}\n{}", r.stdout, r.stderr)
-                    .chars()
-                    .take(800)
-                    .collect()
-            }),
-        });
+        steps.push(
+            VerifyStepResult {
+                step: "cargo-fmt".to_string(),
+                ok: r.ok,
+                exit_code: r.exit_code,
+                ms: r.ms,
+                files_checked: None,
+                error_count: None,
+                diagnostics: None,
+                suites: None,
+                summary: None,
+                detail: None,
+            }
+            .with_failure(&r, Vec::new()),
+        );
     }
     if !opts.skip_lint && !degraded_for_ram {
         let mut args = vec!["clippy".to_string()];
@@ -515,23 +542,27 @@ fn run_rust_verify(
             "warnings".to_string(),
         ]);
         let r = run_step_cmd_timeout(&cargo_bin, &args, repo, step_timeout);
-        steps.push(VerifyStepResult {
-            step: "cargo-clippy".to_string(),
-            ok: r.ok,
-            exit_code: r.exit_code,
-            ms: r.ms,
-            files_checked: None,
-            error_count: None,
-            diagnostics: None,
-            suites: (!crate_list.is_empty()).then(|| crate_list.clone()),
-            summary: None,
-            detail: (!r.ok).then(|| r.stderr.chars().take(1200).collect()),
-        });
+        steps.push(
+            VerifyStepResult {
+                step: "cargo-clippy".to_string(),
+                ok: r.ok,
+                exit_code: r.exit_code,
+                ms: r.ms,
+                files_checked: None,
+                error_count: None,
+                diagnostics: None,
+                suites: (!crate_list.is_empty()).then(|| crate_list.clone()),
+                summary: None,
+                detail: None,
+            }
+            .with_failure(&r, parse_rustc(&r.stderr)),
+        );
     }
     if (opts.auto_tests || !opts.tests.is_empty() || opts.target_expr.is_some())
         && !degraded_for_ram
     {
-        let mut args = vec!["test".to_string()];
+        // Without `--no-fail-fast` cargo stops at the first failing binary and hides the rest.
+        let mut args = vec!["test".to_string(), "--no-fail-fast".to_string()];
         if crate_list.is_empty() {
             args.push("--workspace".to_string());
         } else {
@@ -540,31 +571,31 @@ fn run_rust_verify(
                 args.push(c.clone());
             }
         }
-        if let Some(first_filter) = test_filters.first() {
-            args.push(first_filter.clone());
+        // cargo itself takes a single filter; libtest accepts all of them after `--`.
+        if !test_filters.is_empty() {
+            args.push("--".to_string());
+            args.extend(test_filters.iter().cloned());
         }
         let r = run_step_cmd_timeout(&cargo_bin, &args, repo, step_timeout);
-        let detail_raw = if r.stdout.is_empty() {
-            r.stderr.clone()
-        } else if r.stderr.is_empty() {
-            r.stdout.clone()
-        } else {
-            format!("{}\n{}", r.stdout, r.stderr)
-        };
+        let mut found = parse_libtest(&r.stdout);
+        found.extend(parse_rustc(&r.stderr));
         let mut applied_suites = crate_list;
         applied_suites.extend(test_filters);
-        steps.push(VerifyStepResult {
-            step: "cargo-test".to_string(),
-            ok: r.ok,
-            exit_code: r.exit_code,
-            ms: r.ms,
-            files_checked: None,
-            error_count: None,
-            diagnostics: None,
-            suites: (!applied_suites.is_empty()).then_some(applied_suites),
-            summary: None,
-            detail: (!r.ok).then(|| detail_raw.chars().take(1200).collect()),
-        });
+        steps.push(
+            VerifyStepResult {
+                step: "cargo-test".to_string(),
+                ok: r.ok,
+                exit_code: r.exit_code,
+                ms: r.ms,
+                files_checked: None,
+                error_count: None,
+                diagnostics: None,
+                suites: (!applied_suites.is_empty()).then_some(applied_suites),
+                summary: None,
+                detail: None,
+            }
+            .with_failure(&r, found),
+        );
     }
 }
 
@@ -820,36 +851,42 @@ pub fn run_verify_pipeline(workspace: &Workspace, opts: &VerifyOptions) -> Verif
         ];
         args.extend(inv.frozen_files.iter().cloned());
         let r = run_step_cmd(git_bin, &args, repo);
-        steps.push(VerifyStepResult {
-            step: "frozen-files".to_string(),
-            ok: r.ok,
-            exit_code: r.exit_code,
-            ms: r.ms,
-            files_checked: Some(inv.frozen_files.len()),
-            error_count: None,
-            diagnostics: None,
-            suites: None,
-            summary: None,
-            detail: (!r.ok).then(|| r.stdout.chars().take(600).collect()),
-        });
+        steps.push(
+            VerifyStepResult {
+                step: "frozen-files".to_string(),
+                ok: r.ok,
+                exit_code: r.exit_code,
+                ms: r.ms,
+                files_checked: Some(inv.frozen_files.len()),
+                error_count: None,
+                diagnostics: None,
+                suites: None,
+                summary: None,
+                detail: None,
+            }
+            .with_failure(&r, Vec::new()),
+        );
     }
 
     // Shared Step B: Git whitespace / conflict marker check
     if is_git {
         let args = vec!["diff".to_string(), "--check".to_string()];
         let r = run_step_cmd(git_bin, &args, repo);
-        steps.push(VerifyStepResult {
-            step: "git-diff-check".to_string(),
-            ok: r.ok,
-            exit_code: r.exit_code,
-            ms: r.ms,
-            files_checked: None,
-            error_count: None,
-            diagnostics: None,
-            suites: None,
-            summary: None,
-            detail: (!r.ok).then(|| r.stdout.chars().take(600).collect()),
-        });
+        steps.push(
+            VerifyStepResult {
+                step: "git-diff-check".to_string(),
+                ok: r.ok,
+                exit_code: r.exit_code,
+                ms: r.ms,
+                files_checked: None,
+                error_count: None,
+                diagnostics: None,
+                suites: None,
+                summary: None,
+                detail: None,
+            }
+            .with_failure(&r, Vec::new()),
+        );
     }
 
     // Dispatch polymorphic engine verification
@@ -903,23 +940,21 @@ pub fn run_verify_pipeline(workspace: &Workspace, opts: &VerifyOptions) -> Verif
             ];
             args.extend(code_files.iter().cloned());
             let r = run_step_cmd(&node_bin, &args, repo);
-            let msg = if r.stderr.is_empty() {
-                &r.stdout
-            } else {
-                &r.stderr
-            };
-            steps.push(VerifyStepResult {
-                step: "prettier".to_string(),
-                ok: r.ok,
-                exit_code: r.exit_code,
-                ms: r.ms,
-                files_checked: Some(code_files.len()),
-                error_count: None,
-                diagnostics: None,
-                suites: None,
-                summary: None,
-                detail: (!r.ok).then(|| msg.chars().take(800).collect()),
-            });
+            steps.push(
+                VerifyStepResult {
+                    step: "prettier".to_string(),
+                    ok: r.ok,
+                    exit_code: r.exit_code,
+                    ms: r.ms,
+                    files_checked: Some(code_files.len()),
+                    error_count: None,
+                    diagnostics: None,
+                    suites: None,
+                    summary: None,
+                    detail: None,
+                }
+                .with_failure(&r, Vec::new()),
+            );
         }
 
         // ESLint --max-warnings 0
@@ -934,23 +969,21 @@ pub fn run_verify_pipeline(workspace: &Workspace, opts: &VerifyOptions) -> Verif
             ];
             args.extend(code_files.iter().cloned());
             let r = run_step_cmd(&node_bin, &args, repo);
-            let msg = if r.stdout.is_empty() {
-                &r.stderr
-            } else {
-                &r.stdout
-            };
-            steps.push(VerifyStepResult {
-                step: "eslint".to_string(),
-                ok: r.ok,
-                exit_code: r.exit_code,
-                ms: r.ms,
-                files_checked: Some(code_files.len()),
-                error_count: None,
-                diagnostics: None,
-                suites: None,
-                summary: None,
-                detail: (!r.ok).then(|| msg.chars().take(1200).collect()),
-            });
+            steps.push(
+                VerifyStepResult {
+                    step: "eslint".to_string(),
+                    ok: r.ok,
+                    exit_code: r.exit_code,
+                    ms: r.ms,
+                    files_checked: Some(code_files.len()),
+                    error_count: None,
+                    diagnostics: None,
+                    suites: None,
+                    summary: None,
+                    detail: None,
+                }
+                .with_failure(&r, parse_eslint(&r.stdout)),
+            );
         }
 
         // Architecture boundaries script
@@ -966,18 +999,21 @@ pub fn run_verify_pipeline(workspace: &Workspace, opts: &VerifyOptions) -> Verif
                 .last()
                 .map(|s| vec![s.to_string()])
                 .unwrap_or_default();
-            steps.push(VerifyStepResult {
-                step: "architecture".to_string(),
-                ok: r.ok,
-                exit_code: r.exit_code,
-                ms: r.ms,
-                files_checked: None,
-                error_count: None,
-                diagnostics: None,
-                suites: None,
-                summary: Some(last_line),
-                detail: (!r.ok).then(|| r.stderr.chars().take(1000).collect()),
-            });
+            steps.push(
+                VerifyStepResult {
+                    step: "architecture".to_string(),
+                    ok: r.ok,
+                    exit_code: r.exit_code,
+                    ms: r.ms,
+                    files_checked: None,
+                    error_count: None,
+                    diagnostics: None,
+                    suites: None,
+                    summary: Some(last_line),
+                    detail: None,
+                }
+                .with_failure(&r, Vec::new()),
+            );
         }
 
         // TypeScript compiler check (`tsc --noEmit`), skipped automatically if RAM degraded
@@ -988,25 +1024,21 @@ pub fn run_verify_pipeline(workspace: &Workspace, opts: &VerifyOptions) -> Verif
         {
             let args = vec![tsc.to_string_lossy().to_string(), "--noEmit".to_string()];
             let r = run_step_cmd(&node_bin, &args, repo);
-            let combined = format!("{}\n{}", r.stdout, r.stderr);
-            let diags = if r.ok {
-                Vec::new()
-            } else {
-                parse_tsc_diagnostics(&combined)
-            };
-            let err_count = diags.len();
-            steps.push(VerifyStepResult {
-                step: "tsc".to_string(),
-                ok: r.ok,
-                exit_code: r.exit_code,
-                ms: r.ms,
-                files_checked: None,
-                error_count: Some(err_count),
-                diagnostics: (!r.ok).then(|| diags.into_iter().take(25).collect()),
-                suites: None,
-                summary: None,
-                detail: None,
-            });
+            steps.push(
+                VerifyStepResult {
+                    step: "tsc".to_string(),
+                    ok: r.ok,
+                    exit_code: r.exit_code,
+                    ms: r.ms,
+                    files_checked: None,
+                    error_count: r.ok.then_some(0),
+                    diagnostics: None,
+                    suites: None,
+                    summary: None,
+                    detail: None,
+                }
+                .with_failure(&r, parse_tsc(&r.combined())),
+            );
         }
 
         // Targeted Vitest inferred from the single cached import graph
@@ -1053,18 +1085,21 @@ pub fn run_verify_pipeline(workspace: &Workspace, opts: &VerifyOptions) -> Verif
                 .rev()
                 .map(ToString::to_string)
                 .collect();
-            steps.push(VerifyStepResult {
-                step: "vitest".to_string(),
-                ok: r.ok,
-                exit_code: r.exit_code,
-                ms: r.ms,
-                files_checked: None,
-                error_count: None,
-                diagnostics: None,
-                suites: Some(test_suites),
-                summary: Some(tail_lines),
-                detail: None,
-            });
+            steps.push(
+                VerifyStepResult {
+                    step: "vitest".to_string(),
+                    ok: r.ok,
+                    exit_code: r.exit_code,
+                    ms: r.ms,
+                    files_checked: None,
+                    error_count: None,
+                    diagnostics: None,
+                    suites: Some(test_suites),
+                    summary: Some(tail_lines),
+                    detail: None,
+                }
+                .with_failure(&r, parse_vitest(&r.combined())),
+            );
         }
 
         if opts.readiness
@@ -1080,18 +1115,21 @@ pub fn run_verify_pipeline(workspace: &Workspace, opts: &VerifyOptions) -> Verif
                 .filter(|l| l.contains("[PASS]") || l.contains("[FAIL]"))
                 .map(|l| l.trim().to_string())
                 .collect();
-            steps.push(VerifyStepResult {
-                step: "readiness".to_string(),
-                ok: r.ok,
-                exit_code: r.exit_code,
-                ms: r.ms,
-                files_checked: None,
-                error_count: None,
-                diagnostics: None,
-                suites: None,
-                summary: Some(badges),
-                detail: (!r.ok).then(|| r.stderr.chars().take(800).collect()),
-            });
+            steps.push(
+                VerifyStepResult {
+                    step: "readiness".to_string(),
+                    ok: r.ok,
+                    exit_code: r.exit_code,
+                    ms: r.ms,
+                    files_checked: None,
+                    error_count: None,
+                    diagnostics: None,
+                    suites: None,
+                    summary: Some(badges),
+                    detail: None,
+                }
+                .with_failure(&r, Vec::new()),
+            );
         }
     }
 

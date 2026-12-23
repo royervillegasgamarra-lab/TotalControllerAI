@@ -19,6 +19,12 @@ pub struct CheckpointFileEntry {
     pub path: String,
     pub existed: bool,
     pub sha256: Option<String>,
+    /// Requested by the caller, as opposed to swept in because git reported it dirty.
+    #[serde(default)]
+    pub explicit: bool,
+    /// Parent directories that did not exist yet, deepest first (removed on restore if empty).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_dirs: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -174,7 +180,8 @@ pub fn prune_checkpoints(
     let mut freed_bytes = 0u64;
 
     for cp in entries {
-        if remaining_count <= max_count && remaining_bytes <= max_bytes {
+        // The newest checkpoint is the only way back from the edit in progress: never drop it.
+        if remaining_count <= 1 || (remaining_count <= max_count && remaining_bytes <= max_bytes) {
             break;
         }
         if fs::remove_dir_all(&cp.path).is_ok() {
@@ -223,6 +230,7 @@ pub fn create_checkpoint(
     fs::create_dir_all(&files_dir)?;
 
     let mut targets = BTreeSet::new();
+    let mut explicit = BTreeSet::new();
     if let Some(status_raw) = run_git(&abs_base, &["status", "--porcelain"]) {
         for line in status_raw.lines() {
             if line.len() >= 4 {
@@ -247,6 +255,7 @@ pub fn create_checkpoint(
         if is_safe_relative(&rel) {
             let norm = normalize_rel_path(&rel);
             if !norm.is_empty() {
+                explicit.insert(norm.clone());
                 targets.insert(norm);
             }
         }
@@ -272,10 +281,23 @@ pub fn create_checkpoint(
         } else {
             None
         };
+        let missing_dirs = if existed {
+            Vec::new()
+        } else {
+            Path::new(&rel)
+                .ancestors()
+                .skip(1)
+                .filter(|d| !d.as_os_str().is_empty())
+                .take_while(|d| !abs_base.join(d).exists())
+                .map(normalize_rel_path)
+                .collect()
+        };
         manifest_files.push(CheckpointFileEntry {
+            explicit: explicit.contains(&rel),
             path: rel,
             existed,
             sha256,
+            missing_dirs,
         });
     }
 
@@ -324,15 +346,43 @@ pub fn list_checkpoints(paths: &ControlPaths) -> Result<Vec<CheckpointSummary>> 
     Ok(out)
 }
 
-pub fn restore_checkpoint(paths: &ControlPaths, id: &str) -> Result<RestoreReport> {
-    let cp_dir = paths.checkpoints_dir.join(id);
-    let manifest_path = cp_dir.join("manifest.json");
+pub fn load_checkpoint_manifest(paths: &ControlPaths, id: &str) -> Result<CheckpointManifest> {
+    let mut parts = Path::new(id).components();
+    if !matches!(
+        (parts.next(), parts.next()),
+        (Some(Component::Normal(_)), None)
+    ) {
+        return Err(ExoError::InvalidInput(format!(
+            "Invalid checkpoint id: '{id}'"
+        )));
+    }
+    let manifest_path = paths.checkpoints_dir.join(id).join("manifest.json");
     if !manifest_path.is_file() {
         return Err(ExoError::NotFound(format!("Checkpoint not found: {id}")));
     }
-    let manifest: CheckpointManifest = serde_json::from_str(&fs::read_to_string(&manifest_path)?)?;
+    Ok(serde_json::from_str(&fs::read_to_string(&manifest_path)?)?)
+}
+
+/// Restores every file recorded in the checkpoint, including those that were merely git-dirty.
+pub fn restore_checkpoint(paths: &ControlPaths, id: &str) -> Result<RestoreReport> {
+    restore_entries(paths, id, false)
+}
+
+/// Undoes one transaction: restores only the files its caller named, so unrelated files that
+/// changed in the meantime are left alone.
+pub fn rollback_transaction(paths: &ControlPaths, id: &str) -> Result<RestoreReport> {
+    restore_entries(paths, id, true)
+}
+
+fn restore_entries(paths: &ControlPaths, id: &str, only_explicit: bool) -> Result<RestoreReport> {
+    let mut manifest = load_checkpoint_manifest(paths, id)?;
+    if only_explicit {
+        manifest.files.retain(|f| f.explicit);
+    }
+    let cp_dir = paths.checkpoints_dir.join(id);
     let base_dir = PathBuf::from(&manifest.base_dir);
-    let base_norm = base_dir.to_string_lossy().to_ascii_lowercase();
+    let base_lower = base_dir.to_string_lossy().to_ascii_lowercase();
+    let base_norm = base_lower.strip_prefix(r"\\?\").unwrap_or(&base_lower);
     if let Ok(raw_ro) = std::env::var("TOTALCONTROLLER_READONLY_PATHS")
         && raw_ro
             .split(';')
@@ -345,9 +395,7 @@ pub fn restore_checkpoint(paths: &ControlPaths, id: &str) -> Result<RestoreRepor
             manifest.base_dir
         )));
     }
-    let mut restored = Vec::new();
-    let mut removed = Vec::new();
-
+    // Validate everything before touching the tree, so a bad backup cannot leave it half restored.
     for entry in &manifest.files {
         let rel_path = Path::new(&entry.path);
         if !is_safe_relative(rel_path) {
@@ -374,15 +422,46 @@ pub fn restore_checkpoint(paths: &ControlPaths, id: &str) -> Result<RestoreRepor
                     )));
                 }
             }
-            if let Some(parent) = dest.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::copy(&src, &dest)?;
-            restored.push(entry.path.clone());
-        } else if dest.is_file() {
-            fs::remove_file(&dest)?;
-            removed.push(entry.path.clone());
         }
+    }
+
+    // One locked file must not stop the others from being restored: collect failures and report.
+    let mut restored = Vec::new();
+    let mut removed = Vec::new();
+    let mut failures = Vec::new();
+    for entry in &manifest.files {
+        let dest = base_dir.join(&entry.path);
+        if entry.existed {
+            let src = cp_dir.join("files").join(&entry.path);
+            let outcome = dest
+                .parent()
+                .map_or(Ok(()), fs::create_dir_all)
+                .and_then(|()| fs::copy(&src, &dest));
+            match outcome {
+                Err(err) => failures.push(format!("{}: {err}", entry.path)),
+                Ok(_) if entry.sha256.is_some() && sha256_file(&dest) != entry.sha256 => {
+                    failures.push(format!("{}: content differs after restore", entry.path));
+                }
+                Ok(_) => restored.push(entry.path.clone()),
+            }
+        } else if dest.is_file() {
+            match fs::remove_file(&dest) {
+                Ok(()) => removed.push(entry.path.clone()),
+                Err(err) => failures.push(format!("{}: {err}", entry.path)),
+            }
+        }
+    }
+    for dir in manifest.files.iter().flat_map(|f| &f.missing_dirs) {
+        if is_safe_relative(Path::new(dir)) {
+            // Fails when the directory holds something else, which must then stay.
+            let _ = fs::remove_dir(base_dir.join(dir));
+        }
+    }
+    if !failures.is_empty() {
+        return Err(ExoError::IntegrityMismatch(format!(
+            "Checkpoint {id} was only partly restored: {}",
+            failures.join("; ")
+        )));
     }
 
     Ok(RestoreReport {

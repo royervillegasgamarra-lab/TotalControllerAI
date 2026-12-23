@@ -1,0 +1,29 @@
+.FFE.                                                                    [100%]
+=================================== ERRORS ====================================
+________________________ ERROR at setup of test_setup _________________________
+tests\test_a.py:13: in bad
+    raise RuntimeError("NEEDLE_FIXTURE")
+E   RuntimeError: NEEDLE_FIXTURE
+================================== FAILURES ===================================
+___________________________ TestThing.test_param[2] ___________________________
+tests\test_a.py:5: in test_param
+    assert {"a": n} == {"a": 1}, "NEEDLE_PARAM"
+E   AssertionError: NEEDLE_PARAM
+E   assert {'a': 2} == {'a': 1}
+E     
+E     Differing items:
+E     {'a': 2} != {'a': 1}
+E     Use -v to get more diff
+__________________________________ test_deep __________________________________
+tests\test_a.py:10: in test_deep
+    helper("boom")
+tests\test_a.py:7: in helper
+    raise ValueError("NEEDLE_DEEP " + x)
+E   ValueError: NEEDLE_DEEP boom
+---------------------------- Captured stdout call -----------------------------
+noise
+=========================== short test summary info ===========================
+FAILED tests/test_a.py::TestThing::test_param[2] - AssertionError: NEEDLE_PARAM
+FAILED tests/test_a.py::test_deep - ValueError: NEEDLE_DEEP boom
+ERROR tests/test_a.py::test_setup - RuntimeError: NEEDLE_FIXTURE
+2 failed, 2 passed, 1 error in 0.59s

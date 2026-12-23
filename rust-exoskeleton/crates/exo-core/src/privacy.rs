@@ -218,8 +218,44 @@ pub fn truncate_utf8_budget(input: &str, max_bytes: usize) -> (String, bool) {
     (format!("{}…[truncated]", &input[..end]), true)
 }
 
+/// Shortens text to about `max_bytes` by dropping its middle: a third of the room keeps the start
+/// (what ran) and the rest keeps the end (where errors and totals are). The cut is marked in place.
+pub fn elide_middle(input: &str, max_bytes: usize) -> (String, bool) {
+    if input.len() <= max_bytes {
+        return (input.to_string(), false);
+    }
+    let mut head = max_bytes / 3;
+    while !input.is_char_boundary(head) {
+        head -= 1;
+    }
+    let mut tail = input.len() - (max_bytes - max_bytes / 3);
+    while !input.is_char_boundary(tail) {
+        tail += 1;
+    }
+    (
+        format!(
+            "{}\n[... {} bytes omitted ...]\n{}",
+            &input[..head],
+            tail - head,
+            &input[tail..]
+        ),
+        true,
+    )
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn elide_middle_keeps_both_ends_on_char_boundaries() {
+        let text = format!("START{}END", "ñ€".repeat(500));
+        for max in 8..60 {
+            let (out, cut) = elide_middle(&text, max);
+            assert!(cut && out.contains("bytes omitted"));
+            assert!(out.ends_with("END"), "{out}");
+        }
+        assert_eq!(elide_middle("short", 5), ("short".to_string(), false));
+    }
+
     use super::*;
 
     #[test]

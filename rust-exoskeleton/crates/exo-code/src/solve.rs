@@ -790,7 +790,7 @@ pub fn run_evolutionary_tournament(
         // & TIER L1 (serial targeted tests + fast falsify WITHOUT global tsc!)
         // ====================================================================
         for cand in &opts.candidates {
-            let _ = restore_checkpoint(paths, &baseline_id)?;
+            restore_checkpoint(paths, &baseline_id)?;
             let net_line_delta = compute_net_line_delta(&cand.ops);
             let fingerprint = structural_fingerprint(&cand.ops);
 
@@ -893,18 +893,7 @@ pub fn run_evolutionary_tournament(
                 .steps
                 .iter()
                 .filter(|s| !s.ok)
-                .map(|s| {
-                    format!(
-                        "{}: {}",
-                        s.step,
-                        s.detail
-                            .as_deref()
-                            .unwrap_or("failed")
-                            .chars()
-                            .take(140)
-                            .collect::<String>()
-                    )
-                })
+                .map(|s| format!("{}: {}", s.step, s.failure_brief()))
                 .collect();
 
             // Optional L1 fast property falsification probe
@@ -1001,7 +990,7 @@ pub fn run_evolutionary_tournament(
             }
         } else {
             for (rank, idx) in top2_indices.into_iter().enumerate() {
-                let _ = restore_checkpoint(paths, &baseline_id)?;
+                restore_checkpoint(paths, &baseline_id)?;
                 let cand_ops = raw_evals[idx].cand.ops.clone();
                 let cand_id = raw_evals[idx].cand.id.clone();
                 let touched = raw_evals[idx].touched_files.clone();
@@ -1041,18 +1030,7 @@ pub fn run_evolutionary_tournament(
                             .steps
                             .iter()
                             .filter(|s| !s.ok)
-                            .map(|s| {
-                                format!(
-                                    "L2 {}: {}",
-                                    s.step,
-                                    s.detail
-                                        .as_deref()
-                                        .unwrap_or("failed")
-                                        .chars()
-                                        .take(140)
-                                        .collect::<String>()
-                                )
-                            })
+                            .map(|s| format!("L2 {}: {}", s.step, s.failure_brief()))
                             .collect();
                         raw_evals[idx].failure_reason = Some(msg.join(" | "));
                         continue;
@@ -1103,7 +1081,7 @@ pub fn run_evolutionary_tournament(
     })();
 
     // Always restore baseline cleanly after tournament probing
-    let _ = restore_checkpoint(paths, &baseline_id);
+    restore_checkpoint(paths, &baseline_id)?;
     eval_loop_res?;
 
     // Relative empirical benchmark baseline (only real `bench p50` counts as speed evidence)
@@ -1618,7 +1596,13 @@ fn evaluate_self_evolve_suite(
             return (
                 false,
                 t0.elapsed().as_millis() as u64,
-                "Workspace verification pipeline failed".to_string(),
+                v_rep
+                    .steps
+                    .iter()
+                    .filter(|s| !s.ok)
+                    .map(|s| format!("{}: {}", s.step, s.failure_brief()))
+                    .collect::<Vec<_>>()
+                    .join(" | "),
             );
         }
     }
@@ -1772,7 +1756,7 @@ pub fn run_self_evolution_loop(
     let mut best_promoted_score = -1.0_f64;
 
     for cand in &opts.candidates {
-        let _ = restore_checkpoint(paths, &baseline_id)?;
+        restore_checkpoint(paths, &baseline_id)?;
 
         // Pre-apply Frozen Evaluator SHA-256 + assertion-weakening check
         if let Err(block_err) =
@@ -1821,7 +1805,7 @@ pub fn run_self_evolution_loop(
 
         // Post-apply Frozen Evaluator SHA-256 check
         if let Err(err) = verify_evaluator_manifest_unchanged(&repo_canon, &evaluator_manifest) {
-            let _ = restore_checkpoint(paths, &baseline_id);
+            restore_checkpoint(paths, &baseline_id)?;
             evaluations.push(SelfEvolveCandidateOutcome {
                 id: cand.id.clone(),
                 niche: cand.niche.clone(),
@@ -1851,7 +1835,7 @@ pub fn run_self_evolution_loop(
         let eval_intact =
             verify_evaluator_manifest_unchanged(&repo_canon, &evaluator_manifest).is_ok();
         if !eval_intact {
-            let _ = restore_checkpoint(paths, &baseline_id);
+            restore_checkpoint(paths, &baseline_id)?;
             evaluations.push(SelfEvolveCandidateOutcome {
                 id: cand.id.clone(),
                 niche: cand.niche.clone(),
@@ -1953,7 +1937,7 @@ pub fn run_self_evolution_loop(
     }
 
     // Restore clean baseline, persist bounded Pareto Archive, and apply promoted winner if requested
-    let _ = restore_checkpoint(paths, &baseline_id);
+    restore_checkpoint(paths, &baseline_id)?;
     save_map_elites_archive(paths, &archive);
 
     let mut applied = false;

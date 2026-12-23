@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use exo_core::checkpoint::{create_checkpoint, restore_checkpoint};
 use exo_core::config::{ControlPaths, find_tool_binary, normalize_rel_path};
 use exo_core::git_info::{find_git_root, run_git};
-use exo_core::privacy::{is_sensitive_path, redact_secrets};
+use exo_core::privacy::{elide_middle, is_sensitive_path, redact_secrets};
 use exo_core::workspaces::Workspace;
 use exo_core::{ExoError, Result};
 use exo_system::HeavyTaskLock;
@@ -2755,6 +2755,8 @@ pub struct CommandExecReport {
     pub elapsed_ms: u64,
     pub cwd: String,
     pub shell: String,
+    /// The middle of `stdout` or `stderr` was dropped; both ends are always kept.
+    pub output_truncated: bool,
     pub stdout: String,
     pub stderr: String,
 }
@@ -2837,8 +2839,8 @@ pub fn run_governed_command(
     };
 
     let out = run_cmd_with_timeout(&program, &args, cwd, cap_ms);
-    let stdout_trunc: String = out.stdout.chars().take(6_000).collect();
-    let stderr_trunc: String = out.stderr.chars().take(3_000).collect();
+    let (stdout, stdout_cut) = elide_middle(&out.stdout, 6_000);
+    let (stderr, stderr_cut) = elide_middle(&out.stderr, 3_000);
 
     Ok(CommandExecReport {
         ok: out.ok,
@@ -2847,7 +2849,8 @@ pub fn run_governed_command(
         elapsed_ms: out.ms,
         cwd: cwd.to_string_lossy().to_string(),
         shell: shell_name,
-        stdout: stdout_trunc,
-        stderr: stderr_trunc,
+        output_truncated: stdout_cut || stderr_cut,
+        stdout,
+        stderr,
     })
 }

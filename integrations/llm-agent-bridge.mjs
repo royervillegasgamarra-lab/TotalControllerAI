@@ -36,11 +36,12 @@ export const EXOSKELETON_BIN = resolve(
  * Executes System-2 deterministic tools in ~1-15 ms without respawning processes per turn.
  */
 export class ExoskeletonMcpClient {
-  constructor(binPath = EXOSKELETON_BIN) {
+  constructor(binPath = EXOSKELETON_BIN, env = {}) {
     if (!existsSync(binPath)) {
       throw new Error(`Native exoskeleton binary not found at ${binPath}`);
     }
     this.binPath = binPath;
+    this.env = env;
     this.proc = null;
     this.nextId = 1;
     this.pending = new Map();
@@ -52,6 +53,7 @@ export class ExoskeletonMcpClient {
     this.proc = spawn(this.binPath, ["mcp"], {
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
+      env: { ...process.env, ...this.env },
     });
 
     this.rl = createInterface({ input: this.proc.stdout });
