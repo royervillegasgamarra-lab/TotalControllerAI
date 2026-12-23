@@ -15,20 +15,22 @@ use std::time::Instant;
 
 use chrono::Utc;
 use exo_core::checkpoint::{create_checkpoint, restore_checkpoint};
-use exo_core::config::{ControlPaths, PARETO_MAX_NICHES, find_tool_binary, normalize_rel_path};
+use exo_core::config::{ControlPaths, PARETO_MAX_NICHES, normalize_rel_path};
 use exo_core::git_info::sha256_file;
 use exo_core::privacy::is_sensitive_path;
+use exo_core::task;
 use exo_core::trajectories::{ToolStatEntry, TrajectoryLedger};
 use exo_core::workspaces::Workspace;
 use exo_core::{ExoError, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::edit_tx::{FileEditOp, apply_transactional_edits};
+use crate::evolve::{self, Arena};
 use crate::graph::{is_test_rel, localize_code_ego_graph};
 use crate::oracles::{
     BenchOracleOptions, CodeStructureMetrics, DEFAULT_FALSIFY_SEED, DEFAULT_ORACLE_TIMEOUT_MS,
     FalsifyOracleOptions, MutationOracleOptions, analyze_code_structure, run_bench_oracle,
-    run_cmd_with_timeout, run_falsify_oracle, run_mutation_oracle,
+    run_falsify_oracle, run_mutation_oracle,
 };
 use crate::verify::{VerifyOptions, run_verify_pipeline};
 
@@ -790,7 +792,7 @@ pub fn run_evolutionary_tournament(
         // & TIER L1 (serial targeted tests + fast falsify WITHOUT global tsc!)
         // ====================================================================
         for cand in &opts.candidates {
-            let _ = restore_checkpoint(paths, &baseline_id)?;
+            restore_checkpoint(paths, &baseline_id)?;
             let net_line_delta = compute_net_line_delta(&cand.ops);
             let fingerprint = structural_fingerprint(&cand.ops);
 
@@ -893,18 +895,7 @@ pub fn run_evolutionary_tournament(
                 .steps
                 .iter()
                 .filter(|s| !s.ok)
-                .map(|s| {
-                    format!(
-                        "{}: {}",
-                        s.step,
-                        s.detail
-                            .as_deref()
-                            .unwrap_or("failed")
-                            .chars()
-                            .take(140)
-                            .collect::<String>()
-                    )
-                })
+                .map(|s| format!("{}: {}", s.step, s.failure_brief()))
                 .collect();
 
             // Optional L1 fast property falsification probe
@@ -1001,7 +992,7 @@ pub fn run_evolutionary_tournament(
             }
         } else {
             for (rank, idx) in top2_indices.into_iter().enumerate() {
-                let _ = restore_checkpoint(paths, &baseline_id)?;
+                restore_checkpoint(paths, &baseline_id)?;
                 let cand_ops = raw_evals[idx].cand.ops.clone();
                 let cand_id = raw_evals[idx].cand.id.clone();
                 let touched = raw_evals[idx].touched_files.clone();
@@ -1041,18 +1032,7 @@ pub fn run_evolutionary_tournament(
                             .steps
                             .iter()
                             .filter(|s| !s.ok)
-                            .map(|s| {
-                                format!(
-                                    "L2 {}: {}",
-                                    s.step,
-                                    s.detail
-                                        .as_deref()
-                                        .unwrap_or("failed")
-                                        .chars()
-                                        .take(140)
-                                        .collect::<String>()
-                                )
-                            })
+                            .map(|s| format!("L2 {}: {}", s.step, s.failure_brief()))
                             .collect();
                         raw_evals[idx].failure_reason = Some(msg.join(" | "));
                         continue;
@@ -1103,7 +1083,7 @@ pub fn run_evolutionary_tournament(
     })();
 
     // Always restore baseline cleanly after tournament probing
-    let _ = restore_checkpoint(paths, &baseline_id);
+    restore_checkpoint(paths, &baseline_id)?;
     eval_loop_res?;
 
     // Relative empirical benchmark baseline (only real `bench p50` counts as speed evidence)
@@ -1360,7 +1340,7 @@ pub fn run_evolutionary_tournament(
 
 // =========================================================================
 // Phase 4: Trace-Driven Self-Evolution Loop (`tca_solve(mode="self-evolve")`)
-// Governed by Frozen Evaluator SHA-256 + Atomic Rollback + Pareto Cap (10)
+// On a copy of the project (`evolve.rs`), with frozen evaluators and human approval
 // =========================================================================
 
 #[derive(Debug, Clone, Default)]
@@ -1390,7 +1370,7 @@ pub struct FrozenEvaluatorManifest {
     pub hashes: BTreeMap<String, String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SelfEvolveCandidateOutcome {
     pub id: String,
@@ -1402,8 +1382,25 @@ pub struct SelfEvolveCandidateOutcome {
     pub latency_ms: u64,
     pub capability_score: f64,
     pub promoted: bool,
+    /// Last stage reached: compile, tests, tasks or outcome.
+    pub stage: String,
+    /// In what it beats the base by more than the noise.
+    pub improved: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tasks: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+}
+
+impl SelfEvolveCandidateOutcome {
+    fn of(cand: &SolveCandidate) -> Self {
+        Self {
+            id: cand.id.clone(),
+            niche: cand.niche.clone(),
+            evaluator_intact: true,
+            ..Self::default()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1415,10 +1412,17 @@ pub struct SelfEvolveReport {
     pub recent_failure_count: usize,
     pub evaluator_sha256_files: usize,
     pub evaluator_integrity_verified: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub baseline_ok: Option<bool>,
+    /// Why the project itself does not pass: nothing can be compared with it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub baseline_reason: Option<String>,
     pub baseline_latency_ms: u64,
     pub candidates_evaluated: usize,
     pub promoted_id: Option<String>,
     pub applied: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub not_applied: Option<String>,
     pub pareto_niches_used: usize,
     pub evaluations: Vec<SelfEvolveCandidateOutcome>,
 }
@@ -1570,124 +1574,56 @@ pub fn verify_evaluator_manifest_unchanged(
     Ok(())
 }
 
-fn evaluate_self_evolve_suite(
-    repo: &Path,
-    workspace: &Workspace,
-    paths: &ControlPaths,
-    touched: &[String],
-    run_outcome_tests: bool,
-) -> (bool, u64, String) {
-    let t0 = Instant::now();
-    let is_rust = workspace.kind.starts_with("rust") || repo.join("Cargo.toml").is_file();
+/// Asked before the winner reaches the real project.
+pub type Approve<'a> = &'a mut dyn FnMut(&SelfEvolveReport, &SolveCandidate) -> Result<()>;
 
-    if is_rust {
-        let cargo = find_tool_binary(&["CARGO"], &["cargo.exe", "cargo"])
-            .unwrap_or_else(|| PathBuf::from("cargo"));
-        let args = vec![
-            "test".to_string(),
-            "--workspace".to_string(),
-            "-j".to_string(),
-            "2".to_string(),
-        ];
-        let r = run_cmd_with_timeout(&cargo, &args, repo, 120_000);
-        if !r.ok {
-            let err_msg = if r.stderr.is_empty() {
-                r.stdout.chars().take(240).collect()
-            } else {
-                r.stderr.chars().take(240).collect()
-            };
-            return (false, t0.elapsed().as_millis() as u64, err_msg);
-        }
-    } else {
-        let v_rep = run_verify_pipeline(
-            workspace,
-            &VerifyOptions {
-                files: touched.to_vec(),
-                tests: Vec::new(),
-                auto_tests: true,
-                skip_format: true,
-                skip_lint: true,
-                skip_arch: false,
-                skip_tsc: true,
-                ast_cache_dir: Some(paths.ast_cache_dir.clone()),
-                control_paths: Some(paths.clone()),
-                ..VerifyOptions::default()
-            },
-        );
-        if !v_rep.ok {
-            return (
-                false,
-                t0.elapsed().as_millis() as u64,
-                "Workspace verification pipeline failed".to_string(),
-            );
-        }
+/// Fewer bytes to read count only above this.
+const FEWER_BYTES: f64 = 0.97;
+
+/// What the short tasks say of the candidate: `Err` if it does worse, `Ok(true)` if better.
+fn judge_tasks(report: &serde_json::Value) -> std::result::Result<bool, String> {
+    let side = |s: &str, k: &str| report[s][k].as_u64().unwrap_or(0);
+    let failed = |s: &str| -> BTreeSet<String> {
+        let list = report[s]["failed"].as_array();
+        list.into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect()
+    };
+    let worse: Vec<String> = failed("b").difference(&failed("a")).cloned().collect();
+    if !worse.is_empty() {
+        return Err(format!("tasks it broke: {}", worse.join(", ")));
     }
-
-    if run_outcome_tests {
-        let outcome_script = if repo.join("benchmarks/run-outcome-tests.mjs").is_file() {
-            Some((
-                repo.to_path_buf(),
-                repo.join("benchmarks/run-outcome-tests.mjs"),
-            ))
-        } else if let Some(parent) = repo.parent()
-            && parent.join("benchmarks/run-outcome-tests.mjs").is_file()
-        {
-            Some((
-                parent.to_path_buf(),
-                parent.join("benchmarks/run-outcome-tests.mjs"),
-            ))
-        } else {
-            None
-        };
-        if let Some((cwd, script_path)) = outcome_script {
-            let node = find_tool_binary(
-                &["TOTALCONTROLLER_NODE_BIN", "NODE_BIN"],
-                &["node.exe", "node"],
-            )
-            .unwrap_or_else(|| PathBuf::from("node"));
-            let r = run_cmd_with_timeout(
-                &node,
-                &[script_path.to_string_lossy().to_string()],
-                &cwd,
-                120_000,
-            );
-            if !r.ok {
-                return (
-                    false,
-                    t0.elapsed().as_millis() as u64,
-                    format!(
-                        "Outcome tests failed: {}",
-                        r.stderr.chars().take(200).collect::<String>()
-                    ),
-                );
-            }
-        }
+    let times = |s: &str| -> Vec<u64> {
+        let list = report[s]["ms"].as_array();
+        list.into_iter()
+            .flatten()
+            .filter_map(|v| v.as_u64())
+            .collect()
+    };
+    if evolve::faster(&times("b"), &times("a")) {
+        return Err("it is slower in the short tasks".to_string());
     }
-
-    (
-        true,
-        t0.elapsed().as_millis() as u64,
-        "100% PASS".to_string(),
-    )
+    Ok(side("b", "passed") > side("a", "passed")
+        || (side("b", "bytes") as f64) < side("a", "bytes") as f64 * FEWER_BYTES
+        || evolve::faster(&times("a"), &times("b")))
 }
 
 /// Runs `tca_solve(mode="self-evolve")`:
-/// 1. Reads `memory/tool-stats.json` + recent failures in `memory/trajectories.jsonl` to identify
-///    top bottlenecks and recurring errors.
-/// 2. SHA-256 hashes frozen evaluators (`benchmarks/run-outcome-tests.mjs` + test suites) BEFORE
-///    and AFTER every candidate evaluation; rejects any evaluator tampering with `ConstitutionalBlocked`.
-/// 3. Evaluates candidate patches in isolated checkpoints and promotes into the Pareto Archive
-///    (capped at `PARETO_MAX_NICHES = 10`) ONLY if `tests_pass == 100%`, `regressions == 0`,
-///    and either capability score improves OR latency improves by `>= 5%`.
+/// 1. Reads the recorded calls to tell where time and failures go.
+/// 2. Tries every candidate on a copy of the project, by stages: compile, tests, short tasks and,
+///    if asked, the long suite. Tests and evaluators must stay as they were.
+/// 3. A candidate wins if nothing got worse and something got better by more than the noise.
+/// 4. The winner reaches the project only with `apply_winner` and after `approve`.
 pub fn run_self_evolution_loop(
     paths: &ControlPaths,
     workspace: &Workspace,
     opts: &SelfEvolveOptions,
+    approve: Approve<'_>,
 ) -> Result<SelfEvolveReport> {
     let repo = Path::new(&workspace.path);
     let repo_canon = fs::canonicalize(repo).unwrap_or_else(|_| repo.to_path_buf());
 
-    // 1. Diagnose bottlenecks & recurring errors from O(1) trajectory telemetry
     let stats: BTreeMap<String, ToolStatEntry> =
         TrajectoryLedger::load_tool_stats(paths).unwrap_or_default();
     let mut top_bottlenecks: Vec<ToolBottleneck> = stats
@@ -1707,284 +1643,273 @@ pub fn run_self_evolution_loop(
             .then_with(|| b.calls.cmp(&a.calls))
     });
     top_bottlenecks.truncate(8);
+    let recent_failure_count = TrajectoryLedger::read_recent(paths, 100)
+        .iter()
+        .filter(|r| !r.ok)
+        .count();
 
-    let recent_traj = TrajectoryLedger::read_recent(paths, 100);
-    let recent_failure_count = recent_traj.iter().filter(|r| !r.ok).count();
-
-    // 2. Snapshot frozen evaluator SHA-256 manifest
-    let evaluator_manifest =
-        compute_evaluator_manifest(&repo_canon, workspace, &opts.evaluator_files);
-    let evaluator_sha256_files = evaluator_manifest.hashes.len();
-
+    let manifest = compute_evaluator_manifest(&repo_canon, workspace, &opts.evaluator_files);
     let mut archive = load_map_elites_archive(paths, &workspace.id);
-
-    // Diagnostic-only mode when no candidates are submitted
-    if opts.candidates.is_empty() {
-        return Ok(SelfEvolveReport {
-            workspace: workspace.id.clone(),
-            goal: opts.goal.clone(),
-            top_bottlenecks,
-            recent_failure_count,
-            evaluator_sha256_files,
-            evaluator_integrity_verified: true,
-            baseline_latency_ms: 0,
-            candidates_evaluated: 0,
-            promoted_id: None,
-            applied: false,
-            pareto_niches_used: archive.elites_by_niche.len(),
-            evaluations: Vec::new(),
-        });
-    }
-
-    workspace.policy_tier.ensure_mutable(
-        &workspace.id,
-        "tca_solve(self-evolve)",
-        opts.operator_override,
-    )?;
-
-    // Check every candidate against Frozen Evaluator Guard before touching disk
-    let mut union_files: BTreeSet<String> = BTreeSet::new();
-    for cand in &opts.candidates {
-        for op in &cand.ops {
-            let rel = normalize_rel_path(Path::new(op.path.trim()));
-            if !rel.is_empty() {
-                union_files.insert(rel);
-            }
-        }
-    }
-    let union_vec: Vec<String> = union_files.into_iter().collect();
-    let baseline_cp = create_checkpoint(paths, &repo_canon, "self-evolve-baseline", &union_vec)?;
-    let baseline_id = baseline_cp.id.clone();
-
-    // Measure baseline suite latency
-    let (base_ok, baseline_latency_ms, _) = evaluate_self_evolve_suite(
-        &repo_canon,
-        workspace,
-        paths,
-        &union_vec,
-        opts.run_outcome_tests,
-    );
-    let baseline_regressions_ref = if base_ok { 0usize } else { 1usize };
-
-    let mut evaluations = Vec::with_capacity(opts.candidates.len());
-    let mut promoted_id: Option<String> = None;
-    let mut best_promoted_cand: Option<SolveCandidate> = None;
-    let mut best_promoted_score = -1.0_f64;
-
-    for cand in &opts.candidates {
-        let _ = restore_checkpoint(paths, &baseline_id)?;
-
-        // Pre-apply Frozen Evaluator SHA-256 + assertion-weakening check
-        if let Err(block_err) =
-            assert_patch_respects_frozen_evaluators(&evaluator_manifest, &cand.ops)
-        {
-            evaluations.push(SelfEvolveCandidateOutcome {
-                id: cand.id.clone(),
-                niche: cand.niche.clone(),
-                status: "constitutional-blocked".to_string(),
-                tests_pass_pct: 0.0,
-                regressions: 0,
-                evaluator_intact: false,
-                latency_ms: 0,
-                capability_score: 0.0,
-                promoted: false,
-                reason: Some(block_err.to_string()),
-            });
-            continue;
-        }
-
-        // Apply candidate patch atomically
-        let edit_rep = match apply_transactional_edits(
-            paths,
-            workspace,
-            &format!("self-evolve-{}", cand.id),
-            &cand.ops,
-            false,
-        ) {
-            Ok(rep) => rep,
-            Err(err) => {
-                evaluations.push(SelfEvolveCandidateOutcome {
-                    id: cand.id.clone(),
-                    niche: cand.niche.clone(),
-                    status: "edit-rejected".to_string(),
-                    tests_pass_pct: 0.0,
-                    regressions: 1,
-                    evaluator_intact: true,
-                    latency_ms: 0,
-                    capability_score: 0.0,
-                    promoted: false,
-                    reason: Some(err.to_string()),
-                });
-                continue;
-            }
-        };
-
-        // Post-apply Frozen Evaluator SHA-256 check
-        if let Err(err) = verify_evaluator_manifest_unchanged(&repo_canon, &evaluator_manifest) {
-            let _ = restore_checkpoint(paths, &baseline_id);
-            evaluations.push(SelfEvolveCandidateOutcome {
-                id: cand.id.clone(),
-                niche: cand.niche.clone(),
-                status: "constitutional-blocked".to_string(),
-                tests_pass_pct: 0.0,
-                regressions: 1,
-                evaluator_intact: false,
-                latency_ms: 0,
-                capability_score: 0.0,
-                promoted: false,
-                reason: Some(err.to_string()),
-            });
-            continue;
-        }
-
-        let touched: Vec<String> = edit_rep.edits.iter().map(|e| e.path.clone()).collect();
-        let (cyc, depth, struct_score) = measure_touched_structure(&repo_canon, &touched);
-        let (passed, cand_ms, detail) = evaluate_self_evolve_suite(
-            &repo_canon,
-            workspace,
-            paths,
-            &touched,
-            opts.run_outcome_tests,
-        );
-
-        // Post-eval Frozen Evaluator SHA-256 verification
-        let eval_intact =
-            verify_evaluator_manifest_unchanged(&repo_canon, &evaluator_manifest).is_ok();
-        if !eval_intact {
-            let _ = restore_checkpoint(paths, &baseline_id);
-            evaluations.push(SelfEvolveCandidateOutcome {
-                id: cand.id.clone(),
-                niche: cand.niche.clone(),
-                status: "constitutional-blocked".to_string(),
-                tests_pass_pct: 0.0,
-                regressions: 1,
-                evaluator_intact: false,
-                latency_ms: cand_ms,
-                capability_score: 0.0,
-                promoted: false,
-                reason: Some("Evaluator SHA-256 changed during test execution".to_string()),
-            });
-            continue;
-        }
-
-        let tests_pass_pct = if passed { 100.0 } else { 0.0 };
-        let regressions = if !passed && baseline_regressions_ref == 0 {
-            1
-        } else {
-            0
-        };
-        let latency_improved_5pct =
-            baseline_latency_ms > 0 && (cand_ms as f64) <= (baseline_latency_ms as f64) * 0.95;
-        let capability_score = if passed {
-            round2(70.0 + struct_score + if latency_improved_5pct { 10.0 } else { 5.0 })
-        } else {
-            0.0
-        };
-
-        let niche_key = cand.niche.trim().to_ascii_lowercase();
-        let prior_niche_score = archive
-            .elites_by_niche
-            .get(&niche_key)
-            .map(|e| e.fitness.total);
-        let capability_improved = prior_niche_score.is_none_or(|prev| capability_score > prev);
-
-        let should_promote =
-            passed && regressions == 0 && (capability_improved || latency_improved_5pct);
-
-        if should_promote {
-            let eval_entry = CandidateEvaluation {
-                id: cand.id.clone(),
-                strategy: if cand.strategy.trim().is_empty() {
-                    "self-evolve".to_string()
-                } else {
-                    cand.strategy.clone()
-                },
-                niche: cand.niche.clone(),
-                funnel_tier: "L2-certified".to_string(),
-                passed_all_gates: true,
-                syntax_valid: true,
-                net_line_delta: compute_net_line_delta(&cand.ops),
-                cyclomatic_complexity: cyc,
-                max_nesting_depth: depth,
-                bench_p50_us: None,
-                mutation_score_pct: None,
-                verify_ms: cand_ms,
-                fitness: FitnessBreakdown {
-                    correctness: 50.0,
-                    robustness: 20.0,
-                    parsimony: struct_score,
-                    speed: if latency_improved_5pct { 7.5 } else { 3.75 },
-                    novelty: 7.5,
-                    total: capability_score,
-                },
-                failure_reason: None,
-            };
-            archive.generations_run += 1;
-            archive.updated_at = Utc::now().to_rfc3339();
-            archive
-                .elites_by_niche
-                .insert(niche_key, eval_entry.clone());
-            enforce_pareto_niche_cap(&mut archive);
-            if capability_score > best_promoted_score {
-                best_promoted_score = capability_score;
-                promoted_id = Some(cand.id.clone());
-                best_promoted_cand = Some(cand.clone());
-            }
-        }
-
-        evaluations.push(SelfEvolveCandidateOutcome {
-            id: cand.id.clone(),
-            niche: cand.niche.clone(),
-            status: if should_promote {
-                "promoted".to_string()
-            } else if passed {
-                "passed-not-dominant".to_string()
-            } else {
-                "failed-gates".to_string()
-            },
-            tests_pass_pct,
-            regressions,
-            evaluator_intact: true,
-            latency_ms: cand_ms,
-            capability_score,
-            promoted: should_promote,
-            reason: (!passed).then_some(detail),
-        });
-    }
-
-    // Restore clean baseline, persist bounded Pareto Archive, and apply promoted winner if requested
-    let _ = restore_checkpoint(paths, &baseline_id);
-    save_map_elites_archive(paths, &archive);
-
-    let mut applied = false;
-    if opts.apply_winner
-        && let Some(ref win_cand) = best_promoted_cand
-    {
-        let rep = apply_transactional_edits(
-            paths,
-            workspace,
-            &format!("self-evolve-winner-{}", win_cand.id),
-            &win_cand.ops,
-            false,
-        )?;
-        applied = rep.applied;
-    }
-
-    let evaluator_integrity_verified =
-        verify_evaluator_manifest_unchanged(&repo_canon, &evaluator_manifest).is_ok();
-
-    Ok(SelfEvolveReport {
+    let mut report = SelfEvolveReport {
         workspace: workspace.id.clone(),
         goal: opts.goal.clone(),
         top_bottlenecks,
         recent_failure_count,
-        evaluator_sha256_files,
-        evaluator_integrity_verified,
-        baseline_latency_ms,
-        candidates_evaluated: evaluations.len(),
-        promoted_id,
-        applied,
+        evaluator_sha256_files: manifest.hashes.len(),
+        evaluator_integrity_verified: true,
+        baseline_ok: None,
+        baseline_reason: None,
+        baseline_latency_ms: 0,
+        candidates_evaluated: 0,
+        promoted_id: None,
+        applied: false,
+        not_applied: None,
         pareto_niches_used: archive.elites_by_niche.len(),
-        evaluations,
-    })
+        evaluations: Vec::new(),
+    };
+    // Without candidates it is only a diagnosis.
+    if opts.candidates.is_empty() {
+        return Ok(report);
+    }
+    if opts.apply_winner {
+        workspace.policy_tier.ensure_mutable(
+            &workspace.id,
+            "tca_solve(self-evolve)",
+            opts.operator_override,
+        )?;
+    }
+
+    let blocked = |cand: &SolveCandidate, reason: String| SelfEvolveCandidateOutcome {
+        status: "constitutional-blocked".to_string(),
+        evaluator_intact: false,
+        reason: Some(reason),
+        ..SelfEvolveCandidateOutcome::of(cand)
+    };
+    // Those that touch what judges them do not get to run.
+    let allowed: Vec<bool> = opts
+        .candidates
+        .iter()
+        .map(|c| assert_patch_respects_frozen_evaluators(&manifest, &c.ops).is_ok())
+        .collect();
+    let mut winner: Option<(f64, &SolveCandidate)> = None;
+    if allowed.iter().any(|a| *a) {
+        let arena = Arena::new(paths, workspace)?;
+        let copy = arena.repo("cand");
+        let copy_ws = arena.workspace(workspace, "cand");
+        let base = arena.check(paths, workspace, "base", "Base")?;
+        report.baseline_ok = Some(base.ok);
+        report.baseline_reason = (!base.ok).then(|| format!("{}: {}", base.stage, base.detail));
+        report.baseline_latency_ms = base.ms;
+        let mut base_times = vec![base.ms];
+        // Slow suites are not repeated: nothing is said of their speed.
+        let rounds = match base.ms {
+            0..20_000 => 2,
+            20_000..90_000 => 1,
+            _ => 0,
+        };
+        let mut base_engine: Option<Option<PathBuf>> = None;
+
+        for (n, cand) in opts.candidates.iter().enumerate() {
+            task::check()?;
+            if !allowed[n] {
+                let why = assert_patch_respects_frozen_evaluators(&manifest, &cand.ops);
+                let why = why.err().map(|e| e.to_string()).unwrap_or_default();
+                report.evaluations.push(blocked(cand, why));
+                continue;
+            }
+            let label = format!("Candidato {}/{}", n + 1, opts.candidates.len());
+            let mut out = SelfEvolveCandidateOutcome::of(cand);
+            let edit = apply_transactional_edits(
+                paths,
+                &copy_ws,
+                &format!("self-evolve-{}", cand.id),
+                &cand.ops,
+                false,
+            );
+            let edit = match edit {
+                Ok(edit) => edit,
+                Err(err) => {
+                    out.status = "edit-rejected".to_string();
+                    out.reason = Some(err.to_string());
+                    report.evaluations.push(out);
+                    continue;
+                }
+            };
+            let touched: Vec<String> = edit.edits.iter().map(|e| e.path.clone()).collect();
+            let (_, _, base_score) = measure_touched_structure(&arena.repo("base"), &touched);
+            let (cyc, depth, score) = measure_touched_structure(&copy, &touched);
+
+            let mut better: Vec<&str> = Vec::new();
+            let shorter = compute_net_line_delta(&cand.ops) < 0;
+            if score > base_score || (shorter && score >= base_score) {
+                better.push("simpler");
+            }
+            let mut run = arena.check(paths, workspace, "cand", &label)?;
+            let mut times = vec![run.ms];
+            if run.ok && base.ok {
+                for round in 0..rounds {
+                    // In turns, so that a warm disk or a busy moment does not favour one side.
+                    let order = if round % 2 == 0 {
+                        ["cand", "base"]
+                    } else {
+                        ["base", "cand"]
+                    };
+                    for side in order {
+                        let again = if arena.is_rust() {
+                            arena.tests(side, &label)?
+                        } else {
+                            arena.check(paths, workspace, side, &label)?
+                        };
+                        if side == "base" {
+                            base_times.push(again.ms);
+                        } else {
+                            times.push(again.ms);
+                            if !again.ok {
+                                run = again;
+                                run.detail = format!("passes only sometimes: {}", run.detail);
+                                break;
+                            }
+                        }
+                    }
+                }
+                if rounds > 0 && evolve::faster(&base_times, &times) {
+                    better.push("faster");
+                }
+            }
+            if run.ok && base.ok && arena.is_rust() {
+                if base_engine.is_none() {
+                    base_engine = Some(arena.engine("base", "Base")?);
+                }
+                if let Some(Some(base_exe)) = &base_engine {
+                    match arena.engine("cand", &label)? {
+                        None => {
+                            run.ok = false;
+                            run.stage = "tasks";
+                            run.detail = "the engine does not build for release".to_string();
+                        }
+                        Some(exe) => {
+                            if let Some(tasks) = arena.tasks(base_exe, &exe)? {
+                                match judge_tasks(&tasks) {
+                                    Ok(true) => better.push("better in tasks"),
+                                    Ok(false) => {}
+                                    Err(why) => {
+                                        run.ok = false;
+                                        run.detail = why;
+                                    }
+                                }
+                                run.stage = "tasks";
+                                out.tasks = Some(tasks);
+                            }
+                            run.exe = Some(exe);
+                        }
+                    }
+                }
+            }
+            if run.ok
+                && opts.run_outcome_tests
+                && let Some(suite) = arena.outcome("cand", run.exe.as_deref())?
+            {
+                run.ok = suite.ok;
+                run.stage = suite.stage;
+                run.detail = suite.detail;
+            }
+
+            // The copy of what judges must still be the original.
+            let intact = verify_evaluator_manifest_unchanged(&copy, &manifest);
+            out.latency_ms = times.iter().copied().min().unwrap_or(0);
+            out.stage = run.stage.to_string();
+            if let Err(err) = intact {
+                report.evaluations.push(blocked(cand, err.to_string()));
+                arena.reset(&touched)?;
+                arena.restore(manifest.hashes.keys())?;
+                continue;
+            }
+            out.tests_pass_pct = if run.ok { 100.0 } else { 0.0 };
+            out.regressions = usize::from(!run.ok && base.ok);
+            out.improved = better.iter().map(ToString::to_string).collect();
+            if run.ok {
+                let bonus = 5.0 * better.iter().filter(|b| **b != "simpler").count() as f64;
+                out.capability_score = round2(70.0 + score + bonus);
+            } else {
+                out.reason = Some(format!("{}: {}", run.stage, run.detail));
+            }
+            // A base that fails leaves nothing to compare with, but making it pass is a gain.
+            out.promoted = run.ok && (!base.ok || !better.is_empty());
+            out.status = match (run.ok, out.promoted) {
+                (true, true) => "promoted",
+                (true, false) => "passed-not-dominant",
+                _ => "failed-gates",
+            }
+            .to_string();
+            if out.promoted {
+                let entry = CandidateEvaluation {
+                    id: cand.id.clone(),
+                    strategy: if cand.strategy.trim().is_empty() {
+                        "self-evolve".to_string()
+                    } else {
+                        cand.strategy.clone()
+                    },
+                    niche: cand.niche.clone(),
+                    funnel_tier: "L2-certified".to_string(),
+                    passed_all_gates: true,
+                    syntax_valid: true,
+                    net_line_delta: compute_net_line_delta(&cand.ops),
+                    cyclomatic_complexity: cyc,
+                    max_nesting_depth: depth,
+                    bench_p50_us: None,
+                    mutation_score_pct: None,
+                    verify_ms: out.latency_ms,
+                    fitness: FitnessBreakdown {
+                        correctness: 50.0,
+                        robustness: 20.0,
+                        parsimony: score,
+                        speed: if better.contains(&"faster") { 5.0 } else { 0.0 },
+                        novelty: 0.0,
+                        total: out.capability_score,
+                    },
+                    failure_reason: None,
+                };
+                let niche = cand.niche.trim().to_ascii_lowercase();
+                archive.generations_run += 1;
+                archive.updated_at = Utc::now().to_rfc3339();
+                let prior = archive.elites_by_niche.get(&niche);
+                if prior.is_none_or(|p| out.capability_score > p.fitness.total) {
+                    archive.elites_by_niche.insert(niche, entry);
+                    enforce_pareto_niche_cap(&mut archive);
+                }
+                if winner.is_none_or(|(best, _)| out.capability_score > best) {
+                    winner = Some((out.capability_score, cand));
+                }
+            }
+            report.evaluations.push(out);
+            arena.reset(&touched)?;
+        }
+        save_map_elites_archive(paths, &archive);
+    } else {
+        for cand in &opts.candidates {
+            let why = assert_patch_respects_frozen_evaluators(&manifest, &cand.ops);
+            let why = why.err().map(|e| e.to_string()).unwrap_or_default();
+            report.evaluations.push(blocked(cand, why));
+        }
+    }
+
+    report.candidates_evaluated = report.evaluations.len();
+    report.pareto_niches_used = archive.elites_by_niche.len();
+    report.promoted_id = winner.map(|(_, c)| c.id.clone());
+    report.evaluator_integrity_verified =
+        verify_evaluator_manifest_unchanged(&repo_canon, &manifest).is_ok();
+    if opts.apply_winner
+        && let Some((_, cand)) = winner
+    {
+        match approve(&report, cand) {
+            Ok(()) => {
+                let label = format!("self-evolve-winner-{}", cand.id);
+                let edit = apply_transactional_edits(paths, workspace, &label, &cand.ops, false)?;
+                report.applied = edit.applied;
+            }
+            Err(ExoError::Cancelled) => return Err(ExoError::Cancelled),
+            Err(err) => report.not_applied = Some(err.to_string()),
+        }
+    }
+    Ok(report)
 }

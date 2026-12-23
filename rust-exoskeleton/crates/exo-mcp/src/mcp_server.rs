@@ -1,14 +1,24 @@
 use std::io::{self, BufRead, BufReader, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use exo_core::config::ControlPaths;
 use exo_core::governance::{
     DEFAULT_LLM_BUDGET_BYTES, EXTENDED_LLM_BUDGET_BYTES, enforce_json_budget,
 };
-use exo_core::trajectories::record_mcp_trajectory_and_reflect;
+use exo_core::policy::canonical_tool_name;
+use exo_core::task::{self, TaskContext, TaskEvent};
+use exo_core::trajectories::{
+    CallMetrics, error_signature, phase_of, record_mcp_trajectory_and_reflect,
+};
+use exo_desktop::overlay::{OrbState, orb_begin_work, state_of};
 use serde_json::{Value, json};
 
+use crate::calls::{claims_for, describe, outcome};
 use crate::catalog::{build_tool_catalog, system2_cognitive_prompt};
 use crate::handle_mcp_tool_call;
+use crate::lanes::Lanes;
 
 /// Hard safety cap on a single Content-Length framed JSON-RPC message (16 MiB) to prevent OOM on 8 GB hosts.
 const MAX_RPC_CONTENT_LENGTH_BYTES: usize = 16 * 1024 * 1024;
@@ -110,6 +120,35 @@ fn rpc_err(id: Value, code: i32, message: &str) -> Value {
     })
 }
 
+/// The most specific text a failed result gives: its error, its first diagnostic or its exit code.
+fn failure_text(result: &Value) -> String {
+    fn find(v: &Value) -> Option<String> {
+        match v {
+            Value::Object(map) => {
+                if let Some(e) = map.get("error").and_then(Value::as_str) {
+                    return Some(e.to_string());
+                }
+                if let Some(d) = map.get("diagnostics").and_then(|d| d.get(0)) {
+                    let code = d["code"].as_str().unwrap_or("diagnostic");
+                    return Some(format!("{code}: {}", d["message"].as_str().unwrap_or("")));
+                }
+                map.values()
+                    .filter(|v| v["ok"].as_bool() != Some(true))
+                    .find_map(find)
+            }
+            Value::Array(items) => items
+                .iter()
+                .filter(|v| v["ok"].as_bool() != Some(true))
+                .find_map(find),
+            _ => None,
+        }
+    }
+    find(result).unwrap_or_else(|| match result["exitCode"].as_i64() {
+        Some(code) => format!("exit code {code}"),
+        None => "the tool reported a failure without a reason".to_string(),
+    })
+}
+
 /// Processes a single JSON-RPC 2.0 request/notification message.
 /// Returns `None` for notifications (no `id` field), per JSON-RPC 2.0 & MCP specification.
 pub fn process_mcp_message(paths: &ControlPaths, msg: &Value) -> Option<Value> {
@@ -127,12 +166,11 @@ pub fn process_mcp_message(paths: &ControlPaths, msg: &Value) -> Option<Value> {
                 .get("protocolVersion")
                 .and_then(Value::as_str)
                 .unwrap_or("2024-11-05");
-            let negotiated = match client_ver {
-                "2025-11-25" => "2025-11-25",
-                "2025-06-18" => "2025-06-18",
-                "2025-03-26" => "2025-03-26",
-                _ => "2024-11-05",
-            };
+            // The latest one when the client asks for something else, as the protocol says.
+            let negotiated = LEGACY_PROTOCOLS
+                .into_iter()
+                .find(|v| *v == client_ver)
+                .unwrap_or(LEGACY_PROTOCOLS[0]);
             Some(rpc_ok(
                 id,
                 json!({
@@ -142,10 +180,7 @@ pub fn process_mcp_message(paths: &ControlPaths, msg: &Value) -> Option<Value> {
                         "resources": { "subscribe": false, "listChanged": false },
                         "prompts": { "listChanged": false }
                     },
-                    "serverInfo": {
-                        "name": exo_core::ENGINE_NAME,
-                        "version": exo_core::ENGINE_VERSION,
-                    },
+                    "serverInfo": server_info(),
                     "instructions": system2_cognitive_prompt(),
                 }),
             ))
@@ -177,34 +212,15 @@ pub fn process_mcp_message(paths: &ControlPaths, msg: &Value) -> Option<Value> {
                 .cloned()
                 .unwrap_or_else(|| json!({}));
             let budget = if matches!(
-                name,
-                "tca_code_map"
-                    | "tca_code_verify"
-                    | "tca_batch"
-                    | "tca_solve"
-                    | "exo_code_map"
-                    | "exo_code_verify"
-                    | "exo_batch"
-                    | "exo_solve"
+                canonical_tool_name(name).as_str(),
+                "tca_code_map" | "tca_code_verify" | "tca_batch" | "tca_solve"
             ) {
                 EXTENDED_LLM_BUDGET_BYTES
             } else {
                 DEFAULT_LLM_BUDGET_BYTES
             };
 
-            let active_orb_state = if name.contains("code_") || name.contains("batch") {
-                exo_desktop::overlay::OrbState::CodeAst
-            } else if name.contains("screen_act") {
-                exo_desktop::overlay::OrbState::DesktopAct
-            } else if name.contains("browser") {
-                exo_desktop::overlay::OrbState::BrowserCdp
-            } else if name.contains("3d_studio") {
-                exo_desktop::overlay::OrbState::Sculpt3D
-            } else if name.contains("solve") {
-                exo_desktop::overlay::OrbState::SelfEvolve
-            } else {
-                exo_desktop::overlay::OrbState::Thinking
-            };
+            let (phase, label) = describe(&canonical_tool_name(name), &args);
             // Resolve live spatial anchor so the orb orbits beside Blender, Browser, or observed windows
             let orb_anchor = if cfg!(test) {
                 None
@@ -229,8 +245,9 @@ pub fn process_mcp_message(paths: &ControlPaths, msg: &Value) -> Option<Value> {
             } else {
                 None
             };
-            let orb_guard = exo_desktop::overlay::orb_begin_work(active_orb_state, orb_anchor);
-            let t_call = std::time::Instant::now();
+            let orb_guard = orb_begin_work(state_of(phase), orb_anchor);
+            task::report(phase, label, None);
+            let t_call = Instant::now();
             let call_res = handle_mcp_tool_call(paths, name, &args);
             let call_ms = t_call.elapsed().as_millis() as u64;
 
@@ -265,11 +282,57 @@ pub fn process_mcp_message(paths: &ControlPaths, msg: &Value) -> Option<Value> {
                         exo_core::ExoError::ConstitutionalBlocked(_) => "ConstitutionalBlocked",
                         exo_core::ExoError::ResourceExhausted(_) => "ResourceExhausted",
                         exo_core::ExoError::IntegrityMismatch(_) => "IntegrityMismatch",
+                        exo_core::ExoError::Cancelled => "Cancelled",
                     };
                     (false, Some(kind.to_string()))
                 }
             };
-            let reflect = record_mcp_trajectory_and_reflect(
+            let failure = (!is_ok).then(|| match &call_res {
+                Ok(v) => failure_text(v),
+                Err(e) => e.to_string(),
+            });
+            let mut payload = call_res.unwrap_or_else(
+                |err| json!({ "ok": false, "tool": name, "error": err.to_string() }),
+            );
+            // Images travel in their own block, outside the text budget.
+            let inline_img = payload
+                .as_object_mut()
+                .and_then(|obj| obj.remove("__exoInlineImage"))
+                .filter(|img| img["data"].is_string() && img["mimeType"].is_string())
+                .map(|img| {
+                    json!({ "type": "image", "data": img["data"], "mimeType": img["mimeType"] })
+                });
+            // So does source code, that JSON would escape and the budget would cut anywhere.
+            let extra = payload
+                .as_object_mut()
+                .and_then(|obj| obj.remove("__exoText"))
+                .and_then(|v| v.as_str().map(str::to_string));
+            let extra_len = extra.as_ref().map_or(0, String::len) as u64;
+            let omitted = payload
+                .as_object_mut()
+                .and_then(|obj| obj.remove("__exoOmittedBytes"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let bounded = enforce_json_budget(payload, budget);
+            let text = serde_json::to_string(&bounded).unwrap_or_else(|_| "{}".to_string());
+            let metrics = CallMetrics {
+                bytes_in: args.to_string().len() as u64,
+                bytes_out: text.len() as u64 + extra_len,
+                raw_bytes: omitted
+                    + extra_len
+                    + bounded["originalBytes"]
+                        .as_u64()
+                        .unwrap_or(text.len() as u64),
+                truncated: bounded.get("budgetTruncated").is_some(),
+                phase: phase_of(&canonical_tool_name(name)).to_string(),
+                error_sig: failure.as_deref().map(error_signature),
+                engine: format!(
+                    "{}+{}",
+                    exo_core::ENGINE_VERSION,
+                    exo_core::engine_binary_id()
+                ),
+            };
+            record_mcp_trajectory_and_reflect(
                 paths,
                 name,
                 ws_label,
@@ -277,67 +340,25 @@ pub fn process_mcp_message(paths: &ControlPaths, msg: &Value) -> Option<Value> {
                 call_ms,
                 is_ok,
                 err_kind.clone(),
+                metrics,
             );
 
-            // Synchronize Neural Orb v3.3 completion / alert / evolution wave cleanly with outcome
-            if matches!(
-                err_kind.as_deref(),
-                Some("ConstitutionalBlocked" | "PrivacyBlocked" | "IntegrityMismatch")
-            ) {
-                orb_guard.finish(exo_desktop::overlay::OrbState::Alert, false, 2_200);
-            } else if !is_ok {
-                orb_guard.finish(exo_desktop::overlay::OrbState::Alert, false, 950);
-            } else if reflect.promoted_macro_id.is_some() || reflect.upserted_recovery_edge {
-                orb_guard.finish(exo_desktop::overlay::OrbState::SelfEvolve, false, 1_800);
+            let (outcome, said) = outcome(phase, &bounded, err_kind.as_deref());
+            if bounded["learned"].is_string() {
+                orb_guard.finish(OrbState::SelfEvolve, "He aprendido algo nuevo", 1_800);
             } else {
-                orb_guard.finish(exo_desktop::overlay::OrbState::Idle, call_ms >= 140, 520);
+                let hold = match outcome {
+                    OrbState::Alert => 3_000,
+                    OrbState::Done => 1_600,
+                    _ => 450,
+                };
+                orb_guard.finish(outcome, &said, hold);
             }
-            match call_res {
-                Ok(mut val) => {
-                    // Extract optional inline MCP image block before applying text JSON budget
-                    let inline_img = val
-                        .as_object_mut()
-                        .and_then(|obj| obj.remove("__exoInlineImage"));
-                    let bounded = enforce_json_budget(val, budget);
-                    let text = serde_json::to_string(&bounded).unwrap_or_else(|_| "{}".to_string());
-                    let mut content = vec![json!({ "type": "text", "text": text })];
-                    if let Some(img_obj) = inline_img
-                        && let (Some(data), Some(mime)) = (
-                            img_obj.get("data").and_then(Value::as_str),
-                            img_obj.get("mimeType").and_then(Value::as_str),
-                        )
-                    {
-                        content.push(json!({
-                            "type": "image",
-                            "data": data,
-                            "mimeType": mime,
-                        }));
-                    }
-                    Some(rpc_ok(
-                        id,
-                        json!({
-                            "content": content,
-                            "isError": false,
-                        }),
-                    ))
-                }
-                Err(err) => {
-                    let err_payload = json!({
-                        "ok": false,
-                        "tool": name,
-                        "error": err.to_string(),
-                    });
-                    let text =
-                        serde_json::to_string(&err_payload).unwrap_or_else(|_| err.to_string());
-                    Some(rpc_ok(
-                        id,
-                        json!({
-                            "content": [{ "type": "text", "text": text }],
-                            "isError": true,
-                        }),
-                    ))
-                }
-            }
+            let mut content = vec![json!({ "type": "text", "text": text })];
+            content.extend(extra.map(|t| json!({ "type": "text", "text": t })));
+            content.extend(inline_img);
+            // `isError` also when the tool ran, but what it was asked to do failed.
+            Some(rpc_ok(id, json!({ "content": content, "isError": !is_ok })))
         }
 
         "resources/list" => Some(rpc_ok(
@@ -462,55 +483,507 @@ pub fn process_mcp_message(paths: &ControlPaths, msg: &Value) -> Option<Value> {
     }
 }
 
-/// Runs the Zero-Tokio MCP JSON-RPC 2.0 `stdio` loop (< 4 MB RSS RAM, zero stdout log leaks).
+/// Newest revision, stateless: every request says which one it speaks in `_meta`.
+const MODERN_PROTOCOL: &str = "2026-07-28";
+/// Revisions negotiated once with `initialize`, newest first.
+const LEGACY_PROTOCOLS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+const META_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
+const META_CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
+const META_SERVER_INFO: &str = "io.modelcontextprotocol/serverInfo";
+/// The lists only change when the engine is replaced, which starts a new process.
+const LIST_TTL_MS: u64 = 3_600_000;
+
+fn supported_protocols() -> Vec<&'static str> {
+    std::iter::once(MODERN_PROTOCOL)
+        .chain(LEGACY_PROTOCOLS)
+        .collect()
+}
+
+fn server_info() -> Value {
+    json!({ "name": exo_core::ENGINE_NAME, "version": exo_core::ENGINE_VERSION })
+}
+
+/// Answers one message in the revision it was written in. `None` when it needs no answer.
+pub fn answer(paths: &ControlPaths, msg: &Value) -> Option<Value> {
+    let id = msg.get("id").filter(|id| !id.is_null())?.clone();
+    let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+    let meta = &msg["params"]["_meta"];
+    let version = meta.get(META_VERSION);
+    if version.is_none() && method != "server/discover" {
+        return process_mcp_message(paths, msg);
+    }
+    let Some(version) = version.and_then(Value::as_str) else {
+        return Some(rpc_err(
+            id,
+            -32602,
+            &format!("Missing or invalid _meta[\"{META_VERSION}\"]"),
+        ));
+    };
+    if version != MODERN_PROTOCOL {
+        if LEGACY_PROTOCOLS.contains(&version) && method != "server/discover" {
+            return process_mcp_message(paths, msg);
+        }
+        let mut reply = rpc_err(id, -32022, "Unsupported protocol version");
+        reply["error"]["data"] =
+            json!({ "supported": supported_protocols(), "requested": version });
+        return Some(reply);
+    }
+    if !meta[META_CAPABILITIES].is_object() {
+        return Some(rpc_err(
+            id,
+            -32602,
+            &format!("Missing or invalid _meta[\"{META_CAPABILITIES}\"]"),
+        ));
+    }
+
+    let mut reply = match method {
+        "server/discover" => rpc_ok(
+            id,
+            json!({
+                "supportedVersions": supported_protocols(),
+                "capabilities": { "tools": {}, "resources": {}, "prompts": {} },
+                "instructions": system2_cognitive_prompt(),
+            }),
+        ),
+        "tools/call" if !is_known_tool(&msg["params"]["name"]) => {
+            rpc_err(id, -32602, "Unknown tool")
+        }
+        _ => process_mcp_message(paths, msg)?,
+    };
+    if let Some(result) = reply.get_mut("result") {
+        result["resultType"] = json!("complete");
+        result["_meta"] = json!({ META_SERVER_INFO: server_info() });
+        if method == "server/discover" || method.ends_with("/list") {
+            result["ttlMs"] = json!(LIST_TTL_MS);
+            result["cacheScope"] = json!("public");
+        } else if method == "resources/read" {
+            result["ttlMs"] = json!(0);
+            result["cacheScope"] = json!("private");
+        }
+    }
+    Some(reply)
+}
+
+fn is_known_tool(name: &Value) -> bool {
+    name.as_str().is_some_and(|name| {
+        let canonical = canonical_tool_name(name);
+        build_tool_catalog().iter().any(|t| t.name == canonical)
+    })
+}
+
+/// The only way to stdout. Whole messages, one at a time.
+struct Output<W>(Mutex<W>);
+
+impl<W: Write> Output<W> {
+    fn send(&self, message: &Value, framing: WireFraming) {
+        let mut writer = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        // The client is gone when this fails; the reader sees the end of stdin and closes.
+        let _ = write_rpc_response(&mut *writer, message, framing);
+    }
+}
+
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Listener of one call: moves the Orb and, if the client asked for it, sends MCP progress.
+fn call_listener<W: Write + Send + 'static>(
+    output: &Arc<Output<W>>,
+    framing: WireFraming,
+    token: Option<Value>,
+    cancelled: &Arc<AtomicBool>,
+) -> Arc<dyn Fn(&TaskEvent) + Send + Sync> {
+    let output = Arc::clone(output);
+    let cancelled = Arc::clone(cancelled);
+    let sent = Mutex::new((0u64, None::<(Instant, String)>));
+    Arc::new(move |event| {
+        exo_desktop::overlay::orb_report(event);
+        let Some(token) = token
+            .as_ref()
+            .filter(|_| !cancelled.load(Ordering::Acquire))
+        else {
+            return;
+        };
+        let mut sent = sent.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((at, label)) = &sent.1
+            && (*label == event.label || at.elapsed() < PROGRESS_INTERVAL)
+        {
+            return;
+        }
+        // The protocol wants a number that always grows, and a call changes phase as it goes, so
+        // it counts updates; the figures are in the message.
+        sent.0 += 1;
+        sent.1 = Some((Instant::now(), event.label.clone()));
+        output.send(
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/progress",
+                "params": { "progressToken": token, "progress": sent.0, "message": event.label }
+            }),
+            framing,
+        );
+    })
+}
+
+/// Time given to the calls in progress once the client closes stdin.
+// A test computer may be busy with the rest of the suite.
+const EOF_GRACE_MS: u64 = if cfg!(test) { 30_000 } else { 5_000 };
+const EOF_CLEANUP: Duration = Duration::from_secs(5);
+
+/// Reads messages until the end of `reader`. Calls run in their lanes; everything else is
+/// answered here at once, so the server responds while it works.
+fn serve<R: BufRead, W: Write + Send + 'static>(paths: &ControlPaths, mut reader: R, writer: W) {
+    let output = Arc::new(Output(Mutex::new(writer)));
+    let lanes = Lanes::default();
+    loop {
+        let (msg, framing) = match read_next_rpc_message(&mut reader) {
+            Ok(Some(next)) => next,
+            Ok(None) => break,
+            Err(err) => {
+                let _ = writeln!(io::stderr(), "[totalcontrollerai rpc parse error] {err}");
+                let reply = rpc_err(Value::Null, -32700, &format!("Parse error: {err}"));
+                output.send(&reply, WireFraming::Ndjson);
+                if err.kind() != io::ErrorKind::InvalidData {
+                    break;
+                }
+                continue;
+            }
+        };
+        let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+        if method == "notifications/cancelled" {
+            lanes.cancel(&msg["params"]["requestId"]);
+            continue;
+        }
+        let params = &msg["params"];
+        let claims = match method {
+            "tools/call" => claims_for(
+                paths,
+                &canonical_tool_name(params["name"].as_str().unwrap_or("")),
+                &params["arguments"],
+            ),
+            "resources/read" => Vec::new(),
+            _ => {
+                if let Some(reply) = answer_safely(paths, &msg) {
+                    output.send(&reply, framing);
+                }
+                continue;
+            }
+        };
+        let Some(id) = msg.get("id").filter(|id| !id.is_null()).cloned() else {
+            continue;
+        };
+        let token = params["_meta"]
+            .get("progressToken")
+            .filter(|t| t.is_string() || t.is_number())
+            .cloned();
+        let (paths, output) = (paths.clone(), Arc::clone(&output));
+        lanes.submit(
+            id,
+            claims,
+            Box::new(move |cancelled| {
+                let listener = call_listener(&output, framing, token, &cancelled);
+                let _scope = task::enter(TaskContext {
+                    cancelled: Arc::clone(&cancelled),
+                    listener: Some(listener),
+                });
+                let reply = answer_safely(&paths, &msg);
+                // A cancelled request gets no answer.
+                if let Some(reply) = reply.filter(|_| !cancelled.load(Ordering::Acquire)) {
+                    output.send(&reply, framing);
+                }
+            }),
+        );
+    }
+    let grace = exo_core::proc::env_deadline("TOTALCONTROLLER_EOF_GRACE_MS", EOF_GRACE_MS);
+    lanes.close(grace, EOF_CLEANUP);
+}
+
+fn answer_safely(paths: &ControlPaths, msg: &Value) -> Option<Value> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| answer(paths, msg))).unwrap_or_else(
+        |_| {
+            let _ = writeln!(
+                io::stderr(),
+                "[totalcontrollerai] recovered from internal tool panic"
+            );
+            Some(rpc_err(
+                msg.get("id").cloned()?,
+                -32603,
+                "Internal engine panic recovered safely; server remains online.",
+            ))
+        },
+    )
+}
+
+/// Runs the MCP server on stdio until the client closes it. No Tokio: a reader and one thread per
+/// call in progress.
 pub fn run_stdio_server(paths: &ControlPaths) -> exo_core::Result<()> {
+    // Hash the binary now, off the main thread, so no call pays for it.
+    std::thread::spawn(exo_core::engine_binary_id);
     // Guarantee panics only ever touch stderr, never polluting MCP stdout wire framing
     std::panic::set_hook(Box::new(|info| {
         let _ = writeln!(io::stderr(), "[totalcontrollerai panic] {info}");
     }));
+    serve(paths, BufReader::new(io::stdin().lock()), io::stdout());
+    exo_desktop::overlay::orb_shutdown();
+    let _ = exo_code::lsp::shutdown_all_lsp_sessions();
+    Ok(())
+}
 
-    let stdin = io::stdin();
-    let stdout = io::stdout();
-    let mut reader = BufReader::new(stdin.lock());
-    let mut writer = stdout.lock();
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+    use std::path::PathBuf;
+    use std::sync::mpsc::{Receiver, Sender, channel};
 
-    loop {
-        match read_next_rpc_message(&mut reader) {
-            Ok(Some((msg, framing))) => {
-                let req_id = msg.get("id").cloned();
-                let reply_opt = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    process_mcp_message(paths, &msg)
-                })) {
-                    Ok(opt) => opt,
-                    Err(_) => {
-                        let _ = writeln!(
-                            io::stderr(),
-                            "[totalcontrollerai] recovered from internal tool panic"
-                        );
-                        req_id.map(|id| {
-                            rpc_err(
-                                id,
-                                -32603,
-                                "Internal engine panic recovered safely; server remains online.",
-                            )
-                        })
-                    }
-                };
-                if let Some(reply) = reply_opt {
-                    write_rpc_response(&mut writer, &reply, framing)?;
+    /// The server at the other end of two in-memory pipes.
+    struct Session {
+        root: PathBuf,
+        input: Option<Sender<Vec<u8>>>,
+        output: Receiver<Value>,
+        server: Option<std::thread::JoinHandle<()>>,
+    }
+
+    struct PipeReader(Receiver<Vec<u8>>);
+    impl Read for PipeReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let Ok(bytes) = self.0.recv() else {
+                return Ok(0);
+            };
+            buf[..bytes.len()].copy_from_slice(&bytes);
+            Ok(bytes.len())
+        }
+    }
+
+    struct PipeWriter(Sender<Value>, Vec<u8>);
+    impl Write for PipeWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.1.extend_from_slice(buf);
+            while let Some(end) = self.1.iter().position(|b| *b == b'\n') {
+                let line: Vec<u8> = self.1.drain(..=end).collect();
+                let _ = self
+                    .0
+                    .send(serde_json::from_slice(&line).expect("one JSON per line"));
+            }
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Session {
+        fn new(tag: &str) -> Self {
+            let root = std::env::temp_dir().join(format!("tca_srv_{tag}_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(root.join("repo")).expect("repo");
+            let paths = ControlPaths::from_root(root.join("ctrl"));
+            let (input, rx) = channel();
+            let (tx, output) = channel();
+            let server = std::thread::spawn(move || {
+                serve(
+                    &paths,
+                    BufReader::new(PipeReader(rx)),
+                    PipeWriter(tx, Vec::new()),
+                );
+            });
+            Self {
+                root,
+                input: Some(input),
+                output,
+                server: Some(server),
+            }
+        }
+
+        fn send(&self, msg: Value) {
+            let line = format!("{msg}\n").into_bytes();
+            self.input.as_ref().expect("open").send(line).expect("send");
+        }
+
+        fn call(&self, id: u64, tool: &str, mut args: Value) {
+            args["ws"] = json!(self.root.join("repo"));
+            self.send(json!({
+                "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": { "name": tool, "arguments": args, "_meta": { "progressToken": id } }
+            }));
+        }
+
+        fn next(&self) -> Value {
+            self.output
+                .recv_timeout(Duration::from_secs(30))
+                .expect("message")
+        }
+
+        /// The next answer, skipping progress.
+        fn reply(&self) -> Value {
+            loop {
+                let msg = self.next();
+                if msg.get("id").is_some() {
+                    return msg;
                 }
-            }
-            Ok(None) => {
-                exo_desktop::overlay::orb_shutdown();
-                let _ = exo_code::lsp::shutdown_all_lsp_sessions();
-                break; // Clean EOF from MCP host
-            }
-            Err(err) => {
-                let _ = writeln!(io::stderr(), "[totalcontrollerai rpc parse error] {err}");
-                let parse_err = rpc_err(Value::Null, -32700, &format!("Parse error: {err}"));
-                let _ = write_rpc_response(&mut writer, &parse_err, WireFraming::Ndjson);
             }
         }
     }
-    Ok(())
+
+    impl Drop for Session {
+        fn drop(&mut self) {
+            drop(self.input.take());
+            if let Some(server) = self.server.take() {
+                let _ = server.join();
+            }
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    /// Runs for 20 s unless it is stopped.
+    fn slow_exec() -> Value {
+        if cfg!(windows) {
+            json!({ "domain": "exec", "shell": "cmd", "command": "ping -n 21 127.0.0.1", "timeoutMs": 60000 })
+        } else {
+            json!({ "domain": "exec", "command": "sleep 20", "timeoutMs": 60000 })
+        }
+    }
+
+    #[test]
+    fn server_answers_while_it_works_and_cancelling_is_immediate_and_silent() {
+        let s = Session::new("cancel");
+        s.call(1, "tca_sys_and_memory", slow_exec());
+        let progress = s.next();
+        assert_eq!(progress["method"], "notifications/progress");
+        assert_eq!(progress["params"]["progressToken"], 1);
+        assert!(
+            progress["params"]["message"]
+                .as_str()
+                .is_some_and(|m| !m.is_empty())
+        );
+
+        let started = Instant::now();
+        s.send(json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" }));
+        assert_eq!(s.reply()["id"], 2);
+        s.call(3, "tca_code_map", json!({ "target": ".", "mode": "tree" }));
+        assert_eq!(s.reply()["id"], 3, "reading goes on during a command");
+        // Waits behind the command, so it can only start once that one is really gone.
+        s.call(
+            4,
+            "tca_sys_and_memory",
+            json!({ "domain": "exec", "command": "echo after" }),
+        );
+        s.send(json!({
+            "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "requestId": 1 }
+        }));
+        let after = s.reply();
+        assert_eq!(
+            after["id"], 4,
+            "the cancelled call is never answered: {after}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(12));
+    }
+
+    #[test]
+    fn pipelined_edits_and_reads_keep_their_order() {
+        let s = Session::new("order");
+        for i in 0..6 {
+            let op = if i == 0 {
+                json!({ "path": "a.txt", "oldText": "", "newText": "v0\n", "createIfMissing": true })
+            } else {
+                json!({ "path": "a.txt", "oldText": format!("v{}\n", i - 1), "newText": format!("v{i}\n") })
+            };
+            s.call(
+                i * 2,
+                "tca_code_edit_tx",
+                json!({ "apply": true, "ops": [op] }),
+            );
+            s.call(
+                i * 2 + 1,
+                "tca_code_map",
+                json!({ "target": "a.txt", "mode": "read" }),
+            );
+        }
+        for _ in 0..12 {
+            let r = s.reply();
+            let id = r["id"].as_u64().expect("id");
+            assert_eq!(r["result"]["isError"], false, "{r}");
+            if id % 2 == 1 {
+                let text = r["result"]["content"][1]["text"].as_str().expect("text");
+                assert!(text.contains(&format!("v{}", id / 2)), "call {id}: {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn closing_stdin_lets_short_calls_finish() {
+        let mut s = Session::new("eof");
+        s.call(7, "tca_code_map", json!({ "target": ".", "mode": "tree" }));
+        drop(s.input.take());
+        assert_eq!(s.reply()["id"], 7);
+    }
+
+    fn modern(id: u64, method: &str, mut params: Value) -> Value {
+        params["_meta"] = json!({ META_VERSION: MODERN_PROTOCOL, META_CAPABILITIES: {} });
+        json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })
+    }
+
+    #[test]
+    fn both_protocol_eras_get_the_same_work_in_their_own_shape() {
+        let s = Session::new("eras");
+        s.send(modern(1, "server/discover", json!({})));
+        let r = s.reply();
+        assert_eq!(r["result"]["supportedVersions"][0], MODERN_PROTOCOL);
+        assert_eq!(r["result"]["_meta"][META_SERVER_INFO], server_info());
+
+        s.send(json!({ "jsonrpc": "2.0", "id": 2, "method": "initialize",
+            "params": { "protocolVersion": "2025-11-25" } }));
+        assert_eq!(s.reply()["result"]["protocolVersion"], "2025-11-25");
+
+        for (i, (method, params)) in [
+            ("tools/list", json!({})),
+            ("resources/list", json!({})),
+            ("prompts/list", json!({})),
+            ("prompts/get", json!({ "name": "tca_system2_protocol" })),
+            (
+                "resources/read",
+                json!({ "uri": "tca://workspaces/registry" }),
+            ),
+            (
+                "tools/call",
+                json!({ "name": "tca_code_map", "arguments": {
+                "ws": s.root.join("repo"), "target": ".", "mode": "tree" } }),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let i = i as u64;
+            s.send(json!({ "jsonrpc": "2.0", "id": i, "method": method, "params": params }));
+            let old = s.reply();
+            s.send(modern(i, method, params));
+            let mut new = s.reply();
+            let result = new["result"].as_object_mut().expect("result");
+            assert_eq!(
+                result.remove("resultType"),
+                Some(json!("complete")),
+                "{method}"
+            );
+            assert!(result.remove("_meta").is_some());
+            let cached = result.remove("ttlMs").is_some() && result.remove("cacheScope").is_some();
+            assert_eq!(
+                cached,
+                method.ends_with("/list") || method == "resources/read",
+                "{method}"
+            );
+            assert!(old["result"].is_object());
+            if method != "tools/call" && method != "resources/read" {
+                assert_eq!(old, new, "{method}");
+            }
+        }
+
+        let mut wrong = modern(1, "tools/list", json!({}));
+        wrong["params"]["_meta"][META_VERSION] = json!("1900-01-01");
+        s.send(wrong);
+        let r = s.reply();
+        assert_eq!(r["error"]["code"], -32022);
+        assert_eq!(r["error"]["data"]["requested"], "1900-01-01");
+        s.send(json!({ "jsonrpc": "2.0", "id": 1, "method": "server/discover" }));
+        assert_eq!(s.reply()["error"]["code"], -32602);
+        s.send(modern(1, "tools/call", json!({ "name": "nope" })));
+        assert_eq!(s.reply()["error"]["code"], -32602);
+    }
 }

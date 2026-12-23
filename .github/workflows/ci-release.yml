@@ -32,11 +32,13 @@ jobs:
           components: rustfmt, clippy
 
       - name: Format, Clippy (-D warnings), and Unit Tests
+        # PowerShell would go on after a failed command; bash stops.
+        shell: bash
         working-directory: rust-exoskeleton
         run: |
           cargo fmt --all -- --check
           cargo clippy --workspace --all-targets -- -D warnings
-          cargo test --workspace
+          cargo test --workspace --no-fail-fast
 
       - name: Build Optimized Release Binary
         working-directory: rust-exoskeleton
@@ -67,12 +69,14 @@ jobs:
             - **Windows (PowerShell):** `irm https://raw.githubusercontent.com/royervillegasgamarra-lab/TotalControllerAI/main/scripts/install.ps1 | iex`
             - **Linux (x64):** `curl -fsSL https://raw.githubusercontent.com/royervillegasgamarra-lab/TotalControllerAI/main/scripts/install.sh | bash`
 
-            ### Highlights in v3.2.0
-            - **Neural Orb v3.3 Engine-Synced Lifecycle & Capture Isolation:** RAII `OrbWorkGuard` in-flight tracking (never auto-hides mid-task), `WDA_EXCLUDEFROMCAPTURE` exclusion from DXGI/xcap/OCR captures, multi-monitor virtual-desktop targeting with 54 px lateral standoff, 340 ms impact ripple, and FPS-independent springs.
-            - **Blender Live v3.2 Full DSL Parity:** `tca_lattice_deform` and `tca_recalc_normals` parity in `tca_live_bridge.py`, live Silhouette IoU 3×2/2×2 fast JPEG sheets, `baseBlend`/`exportPath` support, and cross-platform Blender/curl discovery.
-            - **Desktop Mastery & 1:1 DPI OCR Alignment:** native `clipboard` (`read`/`write`/`paste-text`), `window-manage` actions, multi-monitor `0..1000` capture mapping, auto-focused `sweep-capture`, and 1:1 DPI window OCR alignment with Linux `cfg` guards.
-            - **Persistent 90s-TTL LSP Pool & MCP 2025-11-25:** up to 4 warm LSP daemons with 90s idle reaper, 16 MiB `Content-Length` guard, full process-tree timeout cleanup, UTF-8 safe redaction, and lossy UTF-8 console capture.
-            - **Zero Artificial RAM Blocks & Verified Benchmarks:** default `RamAdmissionMode::AdmitFull` (opt-in guard via `TOTALCONTROLLER_RAM_GUARD=1`), up to 16 `tca_solve` candidates, and 28/28 ok benchmarks (~8.66 MB RSS, incl. `ast-grep` & `rg`).
+            ### Highlights in v4.0.0
+            - **Edit, check and read in one call** (`tca_batch`): what an edit breaks is undone and its errors come back whole; failures that were there before are told apart.
+            - **Half the catalog**: 11.8 KB instead of 24.5 KB, and 6.5 KB with `--profile coding`.
+            - **Work that keeps answering**: progress, immediate cancelling, and several calls at once.
+            - **`tca_loop`**: long tasks that are only closed when the engine's own checks pass.
+            - **Jobs, terminals, files with undo, public pages as text, and a browser that stays connected.** Your permission is asked on your screen before something leaves the computer or cannot be undone.
+            - **Blender**: real viewport, several references, and the scene restored if a script fails. The add-on must be updated.
+            - **Neural Orb**: one for all sessions, with what is being done and its progress. Sound is off by default (`TOTALCONTROLLER_SOUND=1`).
           files: |
             bin/totalcontrollerai.exe
             integrations/blender-addon/tca_live_bridge.py
@@ -125,7 +129,7 @@ jobs:
           cargo fmt --all -- --check
           cargo check --workspace
           cargo clippy --workspace --all-targets -- -D warnings
-          cargo test --workspace
+          cargo test --workspace --no-fail-fast
 
       - name: Build Optimized Linux Release Binary
         working-directory: rust-exoskeleton

@@ -5,6 +5,7 @@ bin/*.exe
 bin/*.bak
 bin/*.old*
 bin/*.cmd
+bin/*.version.json
 bin/totalcontrollerai
 rust-exoskeleton/.cargo/config.toml
 rust-exoskeleton/.cargo/tools/*.exe
@@ -12,6 +13,11 @@ rust-exoskeleton/.cargo/tools/*.exe
 # Runtime local state, memory, tokens & captures
 memory/
 captures/
+results/
+audit/
+evolve/
+loops/
+__pycache__/
 checkpoints/
 .mcp-http-token
 *.log

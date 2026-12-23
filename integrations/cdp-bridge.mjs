@@ -1,28 +1,21 @@
 #!/usr/bin/env node
 /**
- * TotalControllerAI · Cross-Platform Zero-Dependency Chrome DevTools Protocol (CDP) Bridge
- * (`integrations/cdp-bridge.mjs`)
+ * TotalControllerAI · Chrome DevTools Protocol bridge (`integrations/cdp-bridge.mjs`)
  *
- * Uses Node.js built-in `fetch` + `WebSocket` (zero npm packages) to control Edge/Chrome/Chromium/Brave
- * across Windows and Linux in the background without stealing focus or moving the user's mouse cursor.
- * Auto-launches an isolated CDP instance and retries once if 127.0.0.1:<port> is unreachable.
+ * Controls Edge/Chrome/Chromium/Brave in the background with what Node.js already has (`fetch` and
+ * `WebSocket`), without touching the user's mouse or focus. Starts an isolated browser when none
+ * answers on the port.
+ *
+ * `--serve` keeps running: one JSON request per line in, one JSON answer per line out. The
+ * connection to each tab stays open, so console and network are recorded between requests.
+ * With a JSON argument it answers that single request and ends.
  */
 
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
-
-const rawArg = process.argv[2];
-if (!rawArg) {
-  console.log(JSON.stringify({ ok: false, error: "Missing JSON request argument" }));
-  process.exit(1);
-}
-
-const req = JSON.parse(rawArg);
-const PORT = Number(req.port || 9222);
-const BASE = `http://127.0.0.1:${PORT}`;
-const OP = String(req.op || "tabs").toLowerCase();
+import { createInterface } from "node:readline";
 
 function findOnPath(names) {
   const dirs = String(process.env.PATH || "")
@@ -86,8 +79,10 @@ function findBrowserExe() {
   ]);
 }
 
-async function listTabs() {
-  const r = await fetch(`${BASE}/json/list`, { signal: AbortSignal.timeout(2500) });
+const base = (port) => `http://127.0.0.1:${port}`;
+
+async function listTabs(port) {
+  const r = await fetch(`${base(port)}/json/list`, { signal: AbortSignal.timeout(2500) });
   if (!r.ok) throw new Error(`CDP HTTP ${r.status}`);
   const all = await r.json();
   return all
@@ -100,17 +95,19 @@ async function listTabs() {
     }));
 }
 
-async function launchIsolatedBrowser(startUrl = "about:blank", headless = false) {
+const shown = (tabs) => tabs.map(({ wsUrl, ...rest }) => rest);
+
+async function launchIsolatedBrowser(port, startUrl = "about:blank", headless = false) {
   const exe = findBrowserExe();
   if (!exe) {
     throw new Error(
       "No Chromium/Chrome/Edge/Brave executable found. Install chromium/chrome/edge or set TOTALCONTROLLER_BROWSER_BIN."
     );
   }
-  const profileDir = join(tmpdir(), `tca-cdp-profile-${PORT}`);
+  const profileDir = join(tmpdir(), `tca-cdp-profile-${port}`);
   mkdirSync(profileDir, { recursive: true });
   const launchArgs = [
-    `--remote-debugging-port=${PORT}`,
+    `--remote-debugging-port=${port}`,
     `--user-data-dir=${profileDir}`,
     "--no-first-run",
     "--no-default-browser-check",
@@ -131,10 +128,10 @@ async function launchIsolatedBrowser(startUrl = "about:blank", headless = false)
   child.unref();
 
   let tabs = [];
-  for (let i = 0; i < 25; i++) {
-    await new Promise((r) => setTimeout(r, 200));
+  for (let i = 0; i < 60; i++) {
+    await sleep(80);
     try {
-      tabs = await listTabs();
+      tabs = await listTabs(port);
       if (tabs.length > 0) break;
     } catch {
       // retry until CDP port accepts HTTP
@@ -154,105 +151,208 @@ function isUnreachableError(err) {
   );
 }
 
-async function listTabsWithAutoLaunch(fallbackUrl = "about:blank") {
+async function listTabsWithAutoLaunch(req, fallbackUrl = "about:blank") {
   try {
-    return { tabs: await listTabs(), autoLaunched: false };
+    return { tabs: await listTabs(req.port), autoLaunched: false };
   } catch (err) {
     if (!isUnreachableError(err)) throw err;
-    const headlessDefault =
+    const headless =
       typeof req.headless === "boolean"
         ? req.headless
         : process.platform !== "win32" && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY;
-    const { tabs } = await launchIsolatedBrowser(fallbackUrl, headlessDefault);
-    if (tabs.length > 0) {
-      return { tabs, autoLaunched: true };
-    }
-    // Retry once explicitly before returning an error
-    const retryTabs = await listTabs();
-    return { tabs: retryTabs, autoLaunched: true };
+    const { tabs } = await launchIsolatedBrowser(req.port, fallbackUrl, headless);
+    return { tabs: tabs.length > 0 ? tabs : await listTabs(req.port), autoLaunched: true };
   }
 }
 
-async function withCdp(wsUrl, fn) {
-  const ws = new WebSocket(wsUrl);
-  let nextId = 1;
-  const pending = new Map();
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-  await new Promise((res, rej) => {
-    const timer = setTimeout(() => rej(new Error("CDP WebSocket connect timeout")), 4000);
-    ws.addEventListener("open", () => {
-      clearTimeout(timer);
-      res();
-    });
-    ws.addEventListener("error", () => {
-      clearTimeout(timer);
-      rej(new Error("CDP WebSocket connection failed"));
-    });
-  });
+const MAX_EVENTS = 200;
+const remember = (list, item) => {
+  list.push(item);
+  if (list.length > MAX_EVENTS) list.shift();
+};
 
-  ws.addEventListener("message", (ev) => {
-    try {
-      const msg = JSON.parse(String(ev.data));
-      if (msg.id && pending.has(msg.id)) {
-        const { res, rej } = pending.get(msg.id);
-        pending.delete(msg.id);
-        if (msg.error) rej(new Error(`CDP ${msg.error.code}: ${msg.error.message}`));
-        else res(msg.result);
-      }
-    } catch {
-      // ignore event frames
+/** An address without the values of its query, where keys and tokens travel. */
+function plainUrl(raw) {
+  try {
+    const url = new URL(raw);
+    if (url.protocol === "data:") return "data:";
+    const keys = [...url.searchParams.keys()];
+    const query = keys.length > 0 ? `?${keys.map((k) => `${k}=…`).join("&")}` : "";
+    return `${url.origin}${url.pathname}${query}`.slice(0, 240);
+  } catch {
+    return String(raw).slice(0, 80);
+  }
+}
+
+/** An open connection to one tab, with what happened in it since it was opened. */
+class Page {
+  constructor(wsUrl) {
+    this.nextId = 1;
+    this.pending = new Map();
+    this.console = [];
+    this.network = [];
+    this.requests = new Map();
+    this.loads = 0;
+    this.lastTraffic = Date.now();
+    this.ws = new WebSocket(wsUrl);
+    this.open = new Promise((res, rej) => {
+      const timer = setTimeout(() => rej(new Error("CDP WebSocket connect timeout")), 4000);
+      this.ws.addEventListener("open", () => {
+        clearTimeout(timer);
+        res();
+      });
+      this.ws.addEventListener("error", () => {
+        clearTimeout(timer);
+        rej(new Error("CDP WebSocket connection failed"));
+      });
+    });
+    this.ws.addEventListener("message", (ev) => this.receive(JSON.parse(String(ev.data))));
+    this.ws.addEventListener("close", () => {
+      this.closed = true;
+      for (const { rej } of this.pending.values()) rej(new Error("The tab was closed"));
+      this.pending.clear();
+    });
+  }
+
+  receive({ id, method, params, result, error }) {
+    if (id) {
+      const waiting = this.pending.get(id);
+      this.pending.delete(id);
+      if (error) waiting?.rej(new Error(`CDP ${error.code}: ${error.message}`));
+      else waiting?.res(result);
+      return;
     }
-  });
+    switch (method) {
+      case "Page.loadEventFired":
+        this.loads++;
+        break;
+      case "Runtime.consoleAPICalled":
+        remember(this.console, {
+          level: params.type,
+          text: params.args
+            .map((a) => a.value ?? a.description ?? a.type)
+            .join(" ")
+            .slice(0, 600),
+        });
+        break;
+      case "Runtime.exceptionThrown": {
+        const d = params.exceptionDetails;
+        remember(this.console, {
+          level: "exception",
+          text: String(d.exception?.description || d.text).slice(0, 1200),
+          at: d.url ? `${plainUrl(d.url)}:${d.lineNumber + 1}` : undefined,
+        });
+        break;
+      }
+      case "Log.entryAdded":
+        remember(this.console, {
+          level: params.entry.level,
+          text: String(params.entry.text).slice(0, 600),
+          at: params.entry.url ? plainUrl(params.entry.url) : undefined,
+        });
+        break;
+      case "Network.requestWillBeSent": {
+        const entry = {
+          method: params.request.method,
+          url: plainUrl(params.request.url),
+          type: params.type,
+          started: params.timestamp,
+        };
+        this.requests.set(params.requestId, entry);
+        this.lastTraffic = Date.now();
+        remember(this.network, entry);
+        break;
+      }
+      case "Network.responseReceived": {
+        const entry = this.requests.get(params.requestId);
+        if (entry) entry.status = params.response.status;
+        break;
+      }
+      case "Network.loadingFinished":
+      case "Network.loadingFailed": {
+        const entry = this.requests.get(params.requestId);
+        this.requests.delete(params.requestId);
+        this.lastTraffic = Date.now();
+        if (!entry) break;
+        entry.ms = Math.round((params.timestamp - entry.started) * 1000);
+        if (params.errorText) entry.failed = params.errorText;
+        break;
+      }
+    }
+  }
 
-  function send(method, params = {}) {
-    const id = nextId++;
+  send(method, params = {}, timeout = 8000) {
+    const id = this.nextId++;
     return new Promise((res, rej) => {
       const timer = setTimeout(() => {
-        pending.delete(id);
+        this.pending.delete(id);
         rej(new Error(`CDP timeout calling ${method}`));
-      }, 8000);
-      pending.set(id, {
-        res: (v) => {
-          clearTimeout(timer);
-          res(v);
-        },
-        rej: (e) => {
-          clearTimeout(timer);
-          rej(e);
-        },
-      });
-      ws.send(JSON.stringify({ id, method, params }));
+      }, timeout);
+      const done = (fn) => (v) => {
+        clearTimeout(timer);
+        fn(v);
+      };
+      this.pending.set(id, { res: done(res), rej: done(rej) });
+      this.ws.send(JSON.stringify({ id, method, params }));
     });
   }
 
-  try {
-    return await fn(send);
-  } finally {
-    try {
-      ws.close();
-    } catch {
-      // ignore
+  async run(expression, awaitPromise = false) {
+    const ev = await this.send(
+      "Runtime.evaluate",
+      { expression, returnByValue: true, awaitPromise },
+      30_000
+    );
+    if (ev.exceptionDetails) {
+      const d = ev.exceptionDetails;
+      throw new Error(String(d.exception?.description || d.text || "JS exception").slice(0, 800));
     }
+    return ev.result?.value;
   }
 }
 
-async function resolveTab(tabId, allowAutoLaunch = true, fallbackUrl = "about:blank") {
-  const { tabs } = allowAutoLaunch
-    ? await listTabsWithAutoLaunch(fallbackUrl)
-    : { tabs: await listTabs() };
+const pages = new Map();
+
+async function pageOf(tab) {
+  const known = pages.get(tab.id);
+  if (known && !known.closed) return known;
+  const page = new Page(tab.wsUrl);
+  await page.open;
+  await Promise.all(["Page", "Runtime", "Log", "Network"].map((d) => page.send(`${d}.enable`)));
+  pages.set(tab.id, page);
+  return page;
+}
+
+async function resolveTab(req, fallbackUrl = "about:blank") {
+  const tabs =
+    req.op === "close"
+      ? await listTabs(req.port)
+      : (await listTabsWithAutoLaunch(req, fallbackUrl)).tabs;
   if (tabs.length === 0) {
-    throw new Error(`No open CDP page tabs found on port ${PORT}. Run op='launch' first.`);
+    throw new Error(`No open CDP page tabs found on port ${req.port}. Run op='launch' first.`);
   }
-  if (tabId) {
-    const found = tabs.find(
-      (t) =>
-        t.id === tabId ||
-        t.url.includes(tabId) ||
-        t.title.toLowerCase().includes(tabId.toLowerCase())
-    );
-    if (found) return found;
+  if (!req.tabId) return tabs[0];
+  const found = tabs.find(
+    (t) =>
+      t.id === req.tabId ||
+      t.url.includes(req.tabId) ||
+      t.title.toLowerCase().includes(req.tabId.toLowerCase())
+  );
+  // Acting on another tab than the one asked for would be worse than failing.
+  if (!found) throw new Error(`No open tab matches '${req.tabId}'; op='tabs' lists them`);
+  return found;
+}
+
+/** Waits until `test` gives something, checking often and giving up at the deadline. */
+async function until(ms, test) {
+  const end = Date.now() + ms;
+  for (;;) {
+    const value = await test();
+    if (value || Date.now() >= end) return value;
+    await sleep(60);
   }
-  return tabs[0];
 }
 
 function buildDomMapExpr(limit) {
@@ -285,200 +385,213 @@ function buildDomMapExpr(limit) {
   })()`;
 }
 
-try {
-  if (OP === "launch") {
-    try {
-      const existing = await listTabs();
-      if (existing.length > 0) {
-        console.log(
-          JSON.stringify({
-            ok: true,
-            op: "launch",
-            alreadyRunning: true,
-            port: PORT,
-            tabs: existing.map(({ wsUrl, ...rest }) => rest),
-          })
-        );
-        process.exit(0);
-      }
-    } catch {
-      // not running yet
+/** Finds the element of a request; runs inside the page. */
+const FIND = `(ref, sel, txt) => {
+  let el = null;
+  if (ref) {
+    el = document.querySelector('[data-tca-ref="' + ref + '"]');
+    // The page changed since it was read: another element must not take its place.
+    if (!el) return null;
+  }
+  if (!el && sel) el = document.querySelector(sel);
+  if (!el && txt) {
+    const all = Array.from(document.querySelectorAll('a,button,input,textarea,[role="button"],[role="link"],[role="tab"]'));
+    const say = (e) => (e.innerText || e.value || e.getAttribute('aria-label') || '').trim().toLowerCase();
+    el = all.find((e) => say(e) === txt) || all.find((e) => say(e).includes(txt));
+  }
+  return el;
+}`;
+
+const target = (req) =>
+  [
+    String(req.targetRef || "").trim().replace(/^#/, ""),
+    String(req.selector || "").trim(),
+    String(req.text || "").trim().toLowerCase(),
+  ]
+    .map((v) => JSON.stringify(v))
+    .join(", ");
+
+const LABEL = `(el) => (el.innerText || el.value || el.getAttribute('aria-label') || el.title || '').trim().replace(/\\s+/g, ' ').slice(0, 80)`;
+
+const OPS = {
+  async launch(req) {
+    const existing = await listTabs(req.port).catch(() => []);
+    if (existing.length > 0) {
+      return { alreadyRunning: true, port: req.port, tabs: shown(existing) };
     }
-    const { exe, tabs } = await launchIsolatedBrowser(req.url || "about:blank", Boolean(req.headless));
-    console.log(
-      JSON.stringify({
-        ok: tabs.length > 0,
-        op: "launch",
-        browser: exe,
-        port: PORT,
-        headless: Boolean(req.headless),
-        tabs: tabs.map(({ wsUrl, ...rest }) => rest),
-      })
-    );
-    process.exit(tabs.length > 0 ? 0 : 1);
-  }
+    const { exe, tabs } = await launchIsolatedBrowser(req.port, req.url, Boolean(req.headless));
+    if (tabs.length === 0) throw new Error(`${exe} started but did not answer`);
+    return { browser: exe, port: req.port, headless: Boolean(req.headless), tabs: shown(tabs) };
+  },
 
-  if (OP === "tabs") {
-    const { tabs, autoLaunched } = await listTabsWithAutoLaunch("about:blank");
-    console.log(
-      JSON.stringify({
-        ok: true,
-        op: "tabs",
-        port: PORT,
-        autoLaunched,
-        count: tabs.length,
-        tabs: tabs.map(({ wsUrl, ...rest }) => rest),
-      })
-    );
-    process.exit(0);
-  }
+  async tabs(req) {
+    const { tabs, autoLaunched } = await listTabsWithAutoLaunch(req);
+    return { port: req.port, autoLaunched, count: tabs.length, tabs: shown(tabs) };
+  },
 
-  const tab = await resolveTab(req.tabId, OP !== "close", OP === "navigate" ? req.url || "about:blank" : "about:blank");
-
-  if (OP === "navigate") {
+  async navigate(req, page) {
     const url = String(req.url || "").trim();
     if (!url) throw new Error("op='navigate' requires url");
-    const out = await withCdp(tab.wsUrl, async (send) => {
-      await send("Page.enable");
-      const nav = await send("Page.navigate", { url });
-      await new Promise((r) => setTimeout(r, Number(req.waitMs || 650)));
-      const info = await send("Runtime.evaluate", {
-        expression: "({ title: document.title, url: location.href })",
-        returnByValue: true,
-      });
-      return { frameId: nav.frameId, ...(info?.result?.value || {}) };
-    });
-    console.log(JSON.stringify({ ok: true, op: "navigate", tabId: tab.id, ...out }));
-    process.exit(0);
-  }
+    const loads = page.loads;
+    const nav = await page.send("Page.navigate", { url }, 30_000);
+    if (nav.errorText) throw new Error(`${url}: ${nav.errorText}`);
+    // `loaderId` is missing when only the fragment changed: nothing is going to load.
+    const loaded = !nav.loaderId || (await until(req.waitMs ?? 10_000, () => page.loads > loads));
+    const info = await page.run("({ title: document.title, url: location.href })");
+    return { ...info, loaded: Boolean(loaded) };
+  },
 
-  if (OP === "dom-map") {
-    const limit = Math.max(5, Math.min(120, Number(req.limit || 50)));
-    const out = await withCdp(tab.wsUrl, async (send) => {
-      const ev = await send("Runtime.evaluate", {
-        expression: buildDomMapExpr(limit),
-        returnByValue: true,
-      });
-      return ev?.result?.value || {};
-    });
-    console.log(JSON.stringify({ ok: true, op: "dom-map", tabId: tab.id, ...out }));
-    process.exit(0);
-  }
+  "dom-map": (req, page) =>
+    page.run(buildDomMapExpr(Math.max(5, Math.min(120, Number(req.limit || 50))))),
 
-  if (OP === "click") {
-    const ref = String(req.targetRef || "").trim().replace(/^#/, "");
-    const selector = String(req.selector || "").trim();
-    const text = String(req.text || "").trim();
-    const out = await withCdp(tab.wsUrl, async (send) => {
-      const expr = `(() => {
-        let el = null;
-        const ref = ${JSON.stringify(ref)};
-        const sel = ${JSON.stringify(selector)};
-        const txt = ${JSON.stringify(text.toLowerCase())};
-        if (ref) el = document.querySelector('[data-tca-ref="' + ref + '"]');
-        if (!el && sel) el = document.querySelector(sel);
-        if (!el && txt) {
-          const all = Array.from(document.querySelectorAll('a,button,input,textarea,[role="button"],[role="link"],[role="tab"]'));
-          el = all.find(e => (e.innerText || e.value || e.getAttribute('aria-label') || '').toLowerCase().includes(txt));
-        }
-        if (!el) return { found: false };
-        el.scrollIntoView({ block: 'center', inline: 'center' });
-        el.click();
-        return { found: true, tag: el.tagName.toLowerCase(), text: (el.innerText || el.value || '').trim().slice(0, 80) };
-      })()`;
-      const ev = await send("Runtime.evaluate", { expression: expr, returnByValue: true });
-      return ev?.result?.value || { found: false };
-    });
-    if (!out.found) throw new Error("CDP target element not found");
-    console.log(JSON.stringify({ ok: true, op: "click", tabId: tab.id, ...out }));
-    process.exit(0);
-  }
+  /** What the page shows as text, once its scripts have run. */
+  async text(req, page) {
+    const text = await page.run(
+      `(() => { const el = ${req.selector ? `document.querySelector(${JSON.stringify(req.selector)})` : "document.body"}; return el && el.innerText; })()`
+    );
+    if (text == null) throw new Error("CDP target element not found");
+    const info = await page.run("({ title: document.title, url: location.href })");
+    return { ...info, pageText: text.replace(/\n{3,}/g, "\n\n") };
+  },
 
-  if (OP === "type") {
-    const ref = String(req.targetRef || "").trim().replace(/^#/, "");
-    const selector = String(req.selector || "").trim();
+  async click(req, page) {
+    const out = await page.run(`(() => {
+      const el = (${FIND})(${target(req)});
+      if (!el) return null;
+      const label = (${LABEL})(el);
+      const form = el.type === 'submit' || (el.tagName === 'BUTTON' && el.type !== 'button' && el.form);
+      const sends = Boolean(form && el.form && el.form.method === 'post');
+      if (!${Boolean(req.confirmed)}) return { ask: { label, sends } };
+      el.scrollIntoView({ block: 'center', inline: 'center' });
+      el.click();
+      return { tag: el.tagName.toLowerCase(), text: label };
+    })()`);
+    if (!out) throw new Error("CDP target element not found; op='dom-map' reads the page again");
+    return out;
+  },
+
+  async type(req, page) {
     const value = String(req.value ?? "");
-    const submit = Boolean(req.submit);
-    const out = await withCdp(tab.wsUrl, async (send) => {
-      const expr = `(() => {
-        let el = null;
-        const ref = ${JSON.stringify(ref)};
-        const sel = ${JSON.stringify(selector)};
-        if (ref) el = document.querySelector('[data-tca-ref="' + ref + '"]');
-        if (!el && sel) el = document.querySelector(sel);
-        if (!el) el = document.activeElement;
-        if (!el) return { found: false };
-        el.focus();
-        if ('value' in el) {
-          el.value = ${JSON.stringify(value)};
-          el.dispatchEvent(new Event('input', { bubbles: true }));
-          el.dispatchEvent(new Event('change', { bubbles: true }));
-        } else if (el.isContentEditable) {
-          el.textContent = ${JSON.stringify(value)};
-          el.dispatchEvent(new Event('input', { bubbles: true }));
-        }
-        if (${submit} && el.form) el.form.requestSubmit();
-        return { found: true, tag: el.tagName.toLowerCase(), length: ${value.length} };
-      })()`;
-      const ev = await send("Runtime.evaluate", { expression: expr, returnByValue: true });
-      return ev?.result?.value || { found: false };
-    });
-    if (!out.found) throw new Error("CDP input target not found");
-    console.log(JSON.stringify({ ok: true, op: "type", tabId: tab.id, ...out }));
-    process.exit(0);
-  }
+    const out = await page.run(`(() => {
+      const el = (${FIND})(${target({ ...req, text: "" })}) || (${Boolean(req.targetRef || req.selector)} ? null : document.activeElement);
+      if (!el) return null;
+      const sends = Boolean(${Boolean(req.submit)} && el.form && el.form.method === 'post');
+      if (sends && !${Boolean(req.confirmed)}) return { ask: { label: document.title, sends } };
+      el.focus();
+      if ('value' in el) {
+        // Through the setter of the browser: libraries such as React replace the one of the element.
+        const own = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), 'value');
+        if (own && own.set) own.set.call(el, ${JSON.stringify(value)});
+        else el.value = ${JSON.stringify(value)};
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+      } else if (el.isContentEditable) {
+        el.textContent = ${JSON.stringify(value)};
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+      } else {
+        return null;
+      }
+      if (${Boolean(req.submit)} && el.form) el.form.requestSubmit();
+      return { tag: el.tagName.toLowerCase(), length: ${value.length} };
+    })()`);
+    if (!out) throw new Error("CDP input target not found; op='dom-map' reads the page again");
+    return out;
+  },
 
-  if (OP === "eval") {
+  /** Until something appears, disappears, the address changes or the network rests. */
+  async wait(req, page) {
+    const ms = req.waitMs ?? 10_000;
+    const started = Date.now();
+    const what = [req.selector && `selector ${req.selector}`, req.text && `text '${req.text}'`, req.url && `address with '${req.url}'`].filter(Boolean);
+    const met = await until(ms, async () => {
+      if (what.length === 0) return page.requests.size === 0 && Date.now() - page.lastTraffic > 500;
+      const here = await page
+        .run(`(() => {
+          const sel = ${JSON.stringify(req.selector || "")}, txt = ${JSON.stringify(req.text || "")}, url = ${JSON.stringify(req.url || "")};
+          const seen = (e) => e && e.getClientRects().length > 0;
+          return (!sel || seen(document.querySelector(sel)))
+            && (!txt || (document.body && document.body.innerText.includes(txt)))
+            && (!url || location.href.includes(url));
+        })()`)
+        // The page is changing under our feet.
+        .catch(() => undefined);
+      return here !== undefined && Boolean(here) !== Boolean(req.gone);
+    });
+    if (!met) {
+      const name = what.join(" and ") || "a quiet network";
+      throw new Error(`${name} ${req.gone ? "was still there" : "did not appear"} after ${ms} ms`);
+    }
+    return { waitedMs: Date.now() - started };
+  },
+
+  console(req, page) {
+    const wanted = String(req.text || "").toLowerCase();
+    const all = page.console.filter((m) => `${m.level} ${m.text}`.toLowerCase().includes(wanted));
+    return { total: all.length, messages: all.slice(-(req.limit || 50)) };
+  },
+
+  network(req, page) {
+    const wanted = String(req.text || "").toLowerCase();
+    const all = page.network.filter((r) =>
+      `${r.method} ${r.url} ${r.status ?? r.failed ?? "pending"} ${r.type}`.toLowerCase().includes(wanted)
+    );
+    return {
+      total: all.length,
+      requests: all
+        .slice(-(req.limit || 50))
+        .map((r) => `${r.method} ${r.url} → ${r.failed ?? r.status ?? "pending"} (${r.type}${r.ms == null ? "" : `, ${r.ms} ms`})`),
+    };
+  },
+
+  async eval(req, page) {
     const script = String(req.script || "").trim();
     if (!script) throw new Error("op='eval' requires script");
-    if (/\bdocument\.cookie\b|\blocalStorage\b|\bsessionStorage\b/i.test(script)) {
+    if (/\bdocument\.cookie\b|\blocalStorage\b|\bsessionStorage\b|\bindexedDB\b/i.test(script)) {
       throw new Error("Privacy guard blocked cookie/storage extraction via tca_browser eval");
     }
-    const out = await withCdp(tab.wsUrl, async (send) => {
-      const ev = await send("Runtime.evaluate", {
-        expression: script,
-        returnByValue: true,
-        awaitPromise: true,
-      });
-      if (ev?.exceptionDetails) {
-        throw new Error(ev.exceptionDetails.text || "JS evaluation exception");
-      }
-      return ev?.result?.value;
-    });
-    console.log(JSON.stringify({ ok: true, op: "eval", tabId: tab.id, value: out }));
-    process.exit(0);
-  }
+    return { value: await page.run(script, true) };
+  },
 
-  if (OP === "close") {
-    const out = await withCdp(tab.wsUrl, async (send) => {
-      await send("Browser.close").catch(() => {});
-      return { closed: true };
-    });
-    console.log(JSON.stringify({ ok: true, op: "close", ...out }));
-    process.exit(0);
-  }
+  async close(_req, page) {
+    await page.send("Browser.close").catch(() => {});
+    pages.clear();
+    return { closed: true };
+  },
 
-  if (OP === "screenshot") {
-    const out = await withCdp(tab.wsUrl, async (send) => {
-      const shot = await send("Page.captureScreenshot", { format: "png" });
-      return shot?.data || "";
-    });
-    console.log(
-      JSON.stringify({
-        ok: Boolean(out),
-        op: "screenshot",
-        tabId: tab.id,
-        pngBase64: out,
-        bytes: Math.round((out.length * 3) / 4),
-      })
-    );
-    process.exit(0);
-  }
+  async screenshot(_req, page) {
+    const { data } = await page.send("Page.captureScreenshot", { format: "png" }, 20_000);
+    return { pngBase64: data, bytes: Math.round((data.length * 3) / 4) };
+  },
+};
 
-  throw new Error(`Unsupported CDP op '${OP}'`);
-} catch (err) {
-  console.log(
-    JSON.stringify({ ok: false, op: OP, error: err instanceof Error ? err.message : String(err) })
-  );
+async function answer(raw) {
+  const req = { ...raw, port: Number(raw.port || 9222), op: String(raw.op || "tabs").toLowerCase() };
+  for (const key of Object.keys(req)) if (req[key] === null) delete req[key];
+  try {
+    if (!Object.hasOwn(OPS, req.op)) throw new Error(`Unsupported CDP op '${req.op}'`);
+    if (req.op === "launch" || req.op === "tabs") {
+      return { ok: true, op: req.op, ...(await OPS[req.op](req)) };
+    }
+    const tab = await resolveTab(req);
+    const page = await pageOf(tab);
+    return { ok: true, op: req.op, tabId: tab.id, ...(await OPS[req.op](req, page)) };
+  } catch (err) {
+    return { ok: false, op: req.op, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+if (process.argv[2] === "--serve") {
+  const lines = createInterface({ input: process.stdin });
+  lines.on("line", async (line) => {
+    const { id, ...req } = JSON.parse(line);
+    process.stdout.write(`${JSON.stringify({ id, ...(await answer(req)) })}\n`);
+  });
+  lines.on("close", () => process.exit(0));
+} else if (process.argv[2]) {
+  // The single request already comes from whoever decides.
+  const out = await answer({ confirmed: true, ...JSON.parse(process.argv[2]) });
+  process.stdout.write(`${JSON.stringify(out)}\n`, () => process.exit(out.ok ? 0 : 1));
+} else {
+  console.log(JSON.stringify({ ok: false, error: "Missing JSON request argument" }));
   process.exit(1);
 }

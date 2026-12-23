@@ -33,6 +33,83 @@ pub struct TrajectoryRecord {
     pub error_kind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovered_by: Option<String>,
+    #[serde(flatten)]
+    pub metrics: CallMetrics,
+}
+
+/// What a call cost the model and how it failed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CallMetrics {
+    /// Size of the arguments the model wrote.
+    pub bytes_in: u64,
+    /// Size of the text the model received.
+    pub bytes_out: u64,
+    /// Size of that text had nothing been condensed or cut.
+    pub raw_bytes: u64,
+    /// Whether that text was cut to fit the budget.
+    pub truncated: bool,
+    /// `understand`, `edit`, `verify`, `execute`, `desktop`, `browser`, `studio3d` or `other`.
+    pub phase: String,
+    /// The error without paths, names or numbers, so equal failures can be counted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_sig: Option<String>,
+    /// Version and hash of the binary that served the call.
+    pub engine: String,
+}
+
+/// Stage of the engineering loop a canonical tool belongs to.
+pub fn phase_of(canonical_tool: &str) -> &'static str {
+    match canonical_tool {
+        "tca_orient" | "tca_code_map" | "tca_code_localize" | "tca_code_search"
+        | "tca_code_impact" | "tca_code_lsp" | "tca_code_cbm_query" => "understand",
+        "tca_code_edit_tx" | "tca_code_ast_rewrite" | "tca_checkpoint" => "edit",
+        "tca_code_verify" => "verify",
+        "tca_batch" | "tca_solve" | "tca_sys_and_memory" => "execute",
+        "tca_screen_observe" | "tca_screen_act" => "desktop",
+        "tca_browser" => "browser",
+        "tca_3d_studio" => "studio3d",
+        _ => "other",
+    }
+}
+
+/// Reduces an error to its shape: quoted text and paths become `*`, numbers become `#`.
+pub fn error_signature(message: &str) -> String {
+    let first = message.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+    let mut shape = String::new();
+    let mut closing: Option<char> = None;
+    let mut prev = ' ';
+    for c in crate::privacy::redact_secrets(first).chars() {
+        if let Some(end) = closing {
+            if c == end {
+                closing = None;
+            }
+        } else if matches!(c, '\'' | '"' | '`') && !prev.is_alphanumeric() {
+            closing = Some(c);
+            shape.push('*');
+        } else {
+            shape.push(c);
+        }
+        prev = c;
+    }
+    let words: Vec<String> = shape
+        .split_whitespace()
+        .map(|w| {
+            if w.contains(['/', '\\']) {
+                return "*".to_string();
+            }
+            let mut out = String::new();
+            for c in w.chars() {
+                if !c.is_ascii_digit() {
+                    out.push(c);
+                } else if !out.ends_with('#') {
+                    out.push('#');
+                }
+            }
+            out
+        })
+        .collect();
+    words.join(" ").chars().take(120).collect()
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -42,6 +119,10 @@ pub struct ToolStatEntry {
     pub fail_rate: f64,
     pub p50_ms: u64,
     pub p95_ms: u64,
+    #[serde(default)]
+    pub avg_bytes_out: u64,
+    #[serde(default)]
+    pub truncated_rate: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub top_recovery: Option<String>,
 }
@@ -351,6 +432,7 @@ impl MicroReflector {
 }
 
 /// Runs the global deterministic Micro-Reflector + records the compact trajectory entry.
+#[allow(clippy::too_many_arguments)]
 pub fn record_mcp_trajectory_and_reflect(
     paths: &ControlPaths,
     tool: &str,
@@ -359,6 +441,7 @@ pub fn record_mcp_trajectory_and_reflect(
     latency_ms: u64,
     ok: bool,
     error_kind: Option<String>,
+    metrics: CallMetrics,
 ) -> MicroReflectOutcome {
     let now_ms = unix_ms_now();
     let outcome = if let Ok(mut guard) = global_reflector().lock() {
@@ -381,7 +464,7 @@ pub fn record_mcp_trajectory_and_reflect(
         }
     };
 
-    let rec = TrajectoryLedger::make_record(
+    let mut rec = TrajectoryLedger::make_record(
         tool,
         ws,
         latency_ms,
@@ -389,6 +472,7 @@ pub fn record_mcp_trajectory_and_reflect(
         error_kind,
         outcome.recovered_by.clone(),
     );
+    rec.metrics = metrics;
     let _ = TrajectoryLedger::record(paths, &rec);
     outcome
 }
@@ -541,6 +625,16 @@ impl TrajectoryLedger {
                 )
             };
 
+            let mean = |previous: f64, batch_sum: f64| {
+                (previous * prev_calls as f64 + batch_sum) / total_calls as f64
+            };
+            let batch_bytes: u64 = records.iter().map(|r| r.metrics.bytes_out).sum();
+            let batch_cut = records.iter().filter(|r| r.metrics.truncated).count();
+            entry.avg_bytes_out =
+                mean(entry.avg_bytes_out as f64, batch_bytes as f64).round() as u64;
+            entry.truncated_rate =
+                (mean(entry.truncated_rate, batch_cut as f64) * 10_000.0).round() / 10_000.0;
+
             entry.calls = total_calls;
             entry.fail_rate = new_fail_rate;
             entry.p50_ms = new_p50;
@@ -645,6 +739,7 @@ impl TrajectoryLedger {
             ok,
             error_kind,
             recovered_by,
+            metrics: CallMetrics::default(),
         }
     }
 }
@@ -712,6 +807,19 @@ mod tests {
         assert_eq!(edit_stat.top_recovery.as_deref(), Some("tca_code_map"));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn error_signature_groups_equal_failures_and_old_records_still_load() {
+        let a = error_signature("Not found: file C:\\a\\x.rs at line 12 for 'foo bar'");
+        let b = error_signature("Not found: file /tmp/y.rs at line 7 for 'baz'\nmore");
+        assert_eq!(a, b);
+        assert_eq!(a, "Not found: file * at line # for *");
+        assert_eq!(error_signature("can't open"), "can't open");
+
+        let old = r#"{"ts":"t","tool":"x","ws":"w","latencyMs":1,"ok":true}"#;
+        let rec: TrajectoryRecord = serde_json::from_str(old).expect("old record");
+        assert_eq!(rec.metrics, CallMetrics::default());
     }
 
     #[test]

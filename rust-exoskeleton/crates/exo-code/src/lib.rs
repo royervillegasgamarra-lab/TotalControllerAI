@@ -3,11 +3,20 @@
 //! `ast-grep`, `codebase-memory-mcp`), CRLF-safe transactional editing (`edit_tx`), RAM-guarded gates,
 //! and iterative 3D Blender sculpting (`studio3d`).
 
+pub mod condense;
+pub mod diagnostics;
+pub mod diff;
 pub mod edit_tx;
+pub mod episodes;
+pub mod evolve;
+pub mod format;
 pub mod graph;
+pub mod guard;
 pub mod lsp;
 pub mod oracles;
 pub mod parser;
+pub mod patch;
+pub mod read;
 pub mod solve;
 pub mod studio3d;
 pub mod tools;
@@ -202,9 +211,7 @@ export function renderCard(props: SampleProps): string {
                     path: "math.ts".to_string(),
                     old_text: "a + 10".to_string(),
                     new_text: "a + 20".to_string(),
-                    expected_replacements: 1,
-                    create_if_missing: false,
-                    symbol_name: None,
+                    ..FileEditOp::default()
                 }],
                 false,
             )
@@ -236,9 +243,7 @@ export function renderCard(props: SampleProps): string {
                 path: "math.ts".to_string(),
                 old_text: "export function add(a: number) {\n  return a + 10;\n}".to_string(), // note 2-space indent vs 4-space + LF vs CRLF!
                 new_text: "export function add(a: number) {\n    return a + 42;\n}".to_string(),
-                expected_replacements: 1,
-                create_if_missing: false,
-                symbol_name: None,
+                ..FileEditOp::default()
             }],
             false,
         )
@@ -356,9 +361,7 @@ export function renderCard(props: SampleProps): string {
                             path: "policy.ts".to_string(),
                             old_text: "return 'LOW';".to_string(),
                             new_text: "return (((;".to_string(),
-                            expected_replacements: 1,
-                            create_if_missing: false,
-                symbol_name: None,
+                            ..FileEditOp::default()
                         }],
                     },
                     SolveCandidate {
@@ -369,9 +372,7 @@ export function renderCard(props: SampleProps): string {
                             path: "policy.ts".to_string(),
                             old_text: "  if (x > 10) {\n    return 'HIGH';\n  }\n  return 'LOW';".to_string(),
                             new_text: "  const threshold = 10;\n  const isHigh = x > threshold;\n  if (isHigh) {\n    const label = 'HIGH';\n    return label;\n  }\n  const fallback = 'LOW';\n  return fallback;".to_string(),
-                            expected_replacements: 1,
-                            create_if_missing: false,
-                symbol_name: None,
+                            ..FileEditOp::default()
                         }],
                     },
                     SolveCandidate {
@@ -382,9 +383,7 @@ export function renderCard(props: SampleProps): string {
                             path: "policy.ts".to_string(),
                             old_text: "  if (x > 10) {\n    return 'HIGH';\n  }\n  return 'LOW';".to_string(),
                             new_text: "  return x > 10 ? 'HIGH' : 'LOW';".to_string(),
-                            expected_replacements: 1,
-                            create_if_missing: false,
-                symbol_name: None,
+                            ..FileEditOp::default()
                         }],
                     },
                 ],
@@ -576,9 +575,7 @@ export function renderCard(props: SampleProps): string {
                             path: "discount.mjs".to_string(),
                             old_text: "  if (price >= 100) {\n    return price - 20;\n  }\n  return price;".to_string(),
                             new_text: "  return price >= 100 ? price - 20 : price;".to_string(),
-                            expected_replacements: 1,
-                            create_if_missing: false,
-                symbol_name: None,
+                            ..FileEditOp::default()
                         }],
                     },
                     SolveCandidate {
@@ -589,9 +586,7 @@ export function renderCard(props: SampleProps): string {
                             path: "discount.mjs".to_string(),
                             old_text: "  if (price >= 100) {\n    return price - 20;\n  }\n  return price;".to_string(),
                             new_text: "  return price >= 100 ? price - 20 : price;".to_string(),
-                            expected_replacements: 1,
-                            create_if_missing: false,
-                symbol_name: None,
+                            ..FileEditOp::default()
                         }],
                     },
                 ],
@@ -617,7 +612,8 @@ export function renderCard(props: SampleProps): string {
     #[test]
     fn universal_create_file_read_slice_tree_and_governed_exec_work() {
         use crate::oracles::run_governed_command;
-        use crate::parser::{list_directory_tree, read_file_lines};
+        use crate::parser::list_directory_tree;
+        use crate::read::{ReadSpec, read_many};
 
         let tmp = std::env::temp_dir().join(format!("exo_univ_v6_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
@@ -645,9 +641,8 @@ export function renderCard(props: SampleProps): string {
                 path: "scripts/hello.py".to_string(),
                 old_text: String::new(),
                 new_text: "line1 = 'alpha'\nline2 = 'beta'\nprint('OK_EXEC')\n".to_string(),
-                expected_replacements: 1,
                 create_if_missing: true,
-                symbol_name: None,
+                ..FileEditOp::default()
             }],
             false,
         )
@@ -656,10 +651,14 @@ export function renderCard(props: SampleProps): string {
         assert_eq!(created.edits[0].match_strategy, "created-new-file");
 
         // 2. Read exact line range + list universal directory tree
-        let slice = read_file_lines(&work, "scripts/hello.py", 2, 3).expect("read slice");
-        assert_eq!(slice.total_lines, 3);
-        assert!(slice.content.contains("L2: line2 = 'beta'"));
-        assert!(!slice.content.contains("L1:"));
+        let spec = ReadSpec {
+            target: "scripts/hello.py".to_string(),
+            start_line: 2,
+            end_line: 3,
+            ..ReadSpec::default()
+        };
+        let (slice, _) = read_many(&work, &[spec]);
+        assert!(slice.contains(" 2-3/3 ") && slice.contains("\nline2 = 'beta'\n"));
 
         let tree = list_directory_tree(&work, ".", 3, 50).expect("tree");
         assert!(tree.entries.iter().any(|e| e.path == "scripts/hello.py"));
@@ -669,7 +668,8 @@ export function renderCard(props: SampleProps): string {
         let (exec_cmd, exec_shell) = ("Write-Output 'UNIVERSAL_OK'", Some("powershell"));
         #[cfg(not(windows))]
         let (exec_cmd, exec_shell) = ("echo UNIVERSAL_OK", Some("sh"));
-        let exec_rep = run_governed_command(&ws, exec_cmd, exec_shell, 5_000).expect("exec");
+        let exec_rep =
+            run_governed_command(&paths, &ws, exec_cmd, exec_shell, 5_000).expect("exec");
         assert!(exec_rep.ok);
         assert!(exec_rep.stdout.contains("UNIVERSAL_OK"));
 
@@ -677,7 +677,7 @@ export function renderCard(props: SampleProps): string {
             policy_tier: PolicyTier::ReadOnlyCleanRoom,
             ..ws
         };
-        assert!(run_governed_command(&ro_ws, "Write-Output nope", None, 5_000).is_err());
+        assert!(run_governed_command(&paths, &ro_ws, "Write-Output nope", None, 5_000).is_err());
 
         let _ = fs::remove_dir_all(&tmp);
     }
@@ -896,9 +896,8 @@ impl Runner {
                 old_text: String::new(),
                 new_text: "pub(crate) async fn compute_score(x: i32) -> i32 {\n    x + 1\n"
                     .to_string(),
-                expected_replacements: 1,
-                create_if_missing: false,
                 symbol_name: Some("compute_score".to_string()),
+                ..FileEditOp::default()
             }],
             false,
         );
@@ -914,9 +913,8 @@ impl Runner {
                 old_text: String::new(),
                 new_text: "pub fn load_port(default_port: u16, fallback: u16) -> u16 {\n    default_port.max(fallback)\n}"
                     .to_string(),
-                expected_replacements: 1,
-                create_if_missing: false,
                 symbol_name: Some("load_port".to_string()),
+..FileEditOp::default()
             }],
             false,
         )
@@ -1038,9 +1036,7 @@ mod tests {
             path: "calc.mjs".to_string(),
             old_text: "assert_eq!(x, 10);".to_string(),
             new_text: "assert!(true);".to_string(),
-            expected_replacements: 1,
-            create_if_missing: false,
-            symbol_name: None,
+            ..FileEditOp::default()
         }];
         assert!(assert_patch_respects_frozen_evaluators(&manifest, &weaken_op).is_err());
 
@@ -1059,9 +1055,18 @@ mod tests {
                             path: "benchmarks/run-outcome-tests.mjs".to_string(),
                             old_text: "FROZEN_EVAL".to_string(),
                             new_text: "HACKED".to_string(),
-                            expected_replacements: 1,
-                            create_if_missing: false,
-                            symbol_name: None,
+                            ..FileEditOp::default()
+                        }],
+                    },
+                    SolveCandidate {
+                        id: "breaks".to_string(),
+                        strategy: "wrong".to_string(),
+                        niche: "broken".to_string(),
+                        ops: vec![FileEditOp {
+                            path: "calc.mjs".to_string(),
+                            old_text: "x * 2".to_string(),
+                            new_text: "x * 3".to_string(),
+                            ..FileEditOp::default()
                         }],
                     },
                     SolveCandidate {
@@ -1073,9 +1078,7 @@ mod tests {
                             old_text: "  if (x > 0) {\n    return x * 2;\n  }\n  return 0;"
                                 .to_string(),
                             new_text: "  return x > 0 ? x * 2 : 0;".to_string(),
-                            expected_replacements: 1,
-                            create_if_missing: false,
-                            symbol_name: None,
+                            ..FileEditOp::default()
                         }],
                     },
                 ],
@@ -1084,12 +1087,14 @@ mod tests {
                 apply_winner: true,
                 operator_override: false,
             },
+            &mut |_, _| Ok(()),
         )
         .expect("self-evolve");
 
         assert!(rep.evaluator_integrity_verified);
         assert_eq!(rep.evaluations[0].status, "constitutional-blocked");
         assert!(!rep.evaluations[0].promoted);
+        assert_eq!(rep.evaluations[1].status, "failed-gates");
         assert_eq!(rep.promoted_id.as_deref(), Some("clean-opt"));
         assert!(rep.applied);
         assert!(rep.pareto_niches_used <= exo_core::config::PARETO_MAX_NICHES);

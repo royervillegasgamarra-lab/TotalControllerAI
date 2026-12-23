@@ -8,14 +8,14 @@ use exo_core::config::{RAM_GRAPH_LRU_CAP, normalize_rel_path};
 use exo_core::privacy::is_sensitive_path;
 use exo_core::{ExoError, Result};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::parser::{
     FileSkeleton, FileSymbol, extract_file_skeleton_from_source, is_supported_python,
     is_supported_rust, resolve_target_path, walk_code_files,
 };
 
-const AST_DISK_CACHE_VERSION: u32 = 4;
+const AST_DISK_CACHE_VERSION: u32 = 5;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -109,6 +109,50 @@ pub struct LocalizeReport {
     pub boundary_warnings: Vec<String>,
     pub cache_hits: usize,
     pub parsed_files: usize,
+}
+
+impl LocalizeReport {
+    /// What the question needs: the exact definitions or, without any, the similar ones; who
+    /// uses them, and the tests.
+    pub fn compact(&self, name: &str) -> Value {
+        let member = name.rsplit([':', '.']).next().unwrap_or(name);
+        let exact = self.definitions.iter().any(|d| d.symbol.name == member);
+        let definitions: Vec<String> = self
+            .definitions
+            .iter()
+            .filter(|d| !exact || d.symbol.name == member)
+            .take(16)
+            .map(|d| format!("{}: {}", d.file, d.symbol.brief()))
+            .collect();
+        let near = |relation: &str| -> Vec<String> {
+            self.ego_nodes
+                .iter()
+                .filter(|n| n.relation == relation)
+                .take(12)
+                .map(|n| match n.hop {
+                    1 => n.file.clone(),
+                    hop => format!("{} (hop {hop})", n.file),
+                })
+                .collect()
+        };
+        let mut out = json!({ "definitions": definitions });
+        if definitions.is_empty() {
+            out["files"] = json!(self.seed_files);
+        } else if !exact {
+            out["note"] = json!("no exact name; these contain it");
+        }
+        for (key, list) in [
+            ("importedBy", near("called-by")),
+            ("imports", near("imports")),
+            ("affectedTests", self.affected_tests.clone()),
+            ("boundaryWarnings", self.boundary_warnings.clone()),
+        ] {
+            if !list.is_empty() {
+                out[key] = json!(list);
+            }
+        }
+        out
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -244,6 +288,9 @@ pub fn is_test_rel(rel: &str) -> bool {
         || rel.contains("/__tests__/")
         || rel.contains(".test.")
         || rel.contains(".spec.")
+        || rel.ends_with("_test.py")
+        || rel.ends_with("_tests.rs")
+        || rel.ends_with("/tests.rs")
         || (rel.ends_with(".py")
             && Path::new(rel)
                 .file_name()

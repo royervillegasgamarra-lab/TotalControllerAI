@@ -1,4 +1,4 @@
-# Installation & Connection Guide — TotalControllerAI v3.0
+# Installation & Connection Guide — TotalControllerAI v4
 
 TotalControllerAI ships as a single native Rust binary (`totalcontrollerai.exe` on Windows, `totalcontrollerai` on Linux, `~5.4 MB`, Zero-Tokio, `~7 MB` active RAM) and works across **4 connection modes**:
 
@@ -73,7 +73,7 @@ cp -f target/release/totalcontrollerai ~/.local/bin/totalcontrollerai
 
 ## 2. Local MCP (`stdio`) — All Coding Agents & IDEs
 
-Local `stdio` gives **`0.25 ms`** warm graph localization, **`~7 MB`** active RAM, and all **18 `tca_*` tools** (plus backwards-compatible `exo_*` aliases).
+Local `stdio` gives **`0.25 ms`** warm graph localization, **`~7 MB`** active RAM, and all **19 `tca_*` tools** (plus backwards-compatible `exo_*` aliases).
 
 ### Claude Code
 ```powershell
@@ -204,10 +204,14 @@ powershell -ExecutionPolicy Bypass -File C:\TotalControllerAI\integrations\voice
 | Variable | Purpose |
 |---|---|
 | `TOTALCONTROLLER_ROOT` | Data root directory (auto-resolved to binary parent / `%LOCALAPPDATA%\TotalControllerAI` on Windows, `$XDG_DATA_HOME/totalcontrollerai` on Linux) |
-| `TOTALCONTROLLER_POLICY` | Set to `unrestricted` for full-autonomy execution (Frozen Evaluator SHA-256, Atomic Rollback, Privacy Guard, and Kill-Switch remain active) |
+| `TOTALCONTROLLER_POLICY` | `unrestricted` never asks for permission. Evaluators, rollback, privacy guard and kill-switch stay active, and what is done is still written down |
 | `TOTALCONTROLLER_READONLY_PATHS` | Semicolon-separated list of directories locked as `ReadOnlyCleanRoom` |
 | `TOTALCONTROLLER_ORB` | Set to `0` to disable the 3D Neural Orb overlay |
-| `TOTALCONTROLLER_SOUND` | Set to `0` to disable synthesized holographic audio cues |
+| `TOTALCONTROLLER_SOUND` | Set to `1` for sounds; off by default |
+| `TOTALCONTROLLER_PROFILE` | Tools offered: `coding`, `3d`, `desktop` or `full` (default). Same as `mcp --profile` |
+| `TOTALCONTROLLER_CONFIRM` | `deny` on machines with nobody in front: what would need your permission is refused without asking. No value says yes |
+| `TOTALCONTROLLER_READONLY` | `1` refuses everything that is not a plain read |
+| `TOTALCONTROLLER_BIN` | Engine used by the scripts in `benchmarks/`, to try another build |
 | `TOTALCONTROLLER_BLENDER_BIN` | Explicit path to `blender` / `blender.exe` |
 | `TOTALCONTROLLER_RG_BIN` / `TOTALCONTROLLER_AST_GREP_BIN` / `TOTALCONTROLLER_FD_BIN` / `TOTALCONTROLLER_CBM_BIN` | Optional overrides for external CLI tools |
 | `TCA_HTTP_PORT` / `TCA_HTTP_TOKEN` | Override HTTP bridge port or session token |

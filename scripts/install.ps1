@@ -66,8 +66,58 @@ $AddonSrc = Join-Path $Root "integrations\blender-addon\tca_live_bridge.py"
 Write-Host "=== TotalControllerAI v3.0 Setup ===" -ForegroundColor Cyan
 Write-Host "Root: $Root | DryRun: $DryRun"
 
+function Get-ExeInfo {
+  param([string]$Path)
+  if (-not (Test-Path $Path)) { return $null }
+  $reported = $null
+  try { $reported = (& $Path --version | Out-String | ConvertFrom-Json) } catch { }
+  $version = "unknown"
+  if ($reported -and $reported.engine) { $version = ($reported.engine -split "/")[-1] }
+  return [pscustomobject]@{
+    version = $version
+    sha256  = (Get-FileHash -Algorithm SHA256 $Path).Hash.ToLowerInvariant()
+  }
+}
+
+# Puts a new binary in place. Windows cannot overwrite a running exe but can rename it, so the
+# previous one is kept beside it and comes back if the new one does not run.
+function Install-Exe {
+  param([string]$NewExe, [string]$Source)
+  $previous = $null
+  if (Test-Path $ExePath) {
+    $previous = Join-Path $BinDir ("totalcontrollerai.prev-{0}.exe" -f (Get-Date -Format "yyyyMMddHHmmss"))
+    Move-Item $ExePath $previous
+  }
+  Copy-Item -Force $NewExe $ExePath
+  $info = Get-ExeInfo $ExePath
+  if ($info.version -eq "unknown") {
+    Remove-Item -Force $ExePath
+    if ($previous) { Move-Item $previous $ExePath }
+    throw "The new binary does not run; the previous one was restored."
+  }
+  [pscustomobject]@{
+    version     = $info.version
+    sha256      = $info.sha256
+    source      = $Source
+    installedAt = (Get-Date).ToUniversalTime().ToString("o")
+  } | ConvertTo-Json | Set-Content -Path (Join-Path $BinDir "totalcontrollerai.version.json") -Encoding ASCII
+  Write-Host "[OK] Installed $($info.version) ($($info.sha256.Substring(0, 12))) from $Source -> $ExePath" -ForegroundColor Green
+}
+
+$WantedVersion = $null
+$cargoToml = Join-Path $Root "rust-exoskeleton\Cargo.toml"
+if (Test-Path $cargoToml) {
+  $m = Select-String -Path $cargoToml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
+  if ($m) { $WantedVersion = $m.Matches[0].Groups[1].Value }
+}
+$Installed = Get-ExeInfo $ExePath
+$Outdated = $Installed -and $WantedVersion -and ($Installed.version -ne $WantedVersion)
+if ($Outdated) {
+  Write-Host "[INFO] Installed binary is $($Installed.version); this checkout is $WantedVersion." -ForegroundColor Yellow
+}
+
 # 1. Obtain Native Binary (existing -> prebuilt GitHub Release download -> cargo source build fallback)
-if (-not (Test-Path $ExePath) -or $BuildFromSource) {
+if (-not $Installed -or $Outdated -or $BuildFromSource) {
   if ($DryRun) {
     Write-Host "[DRY-RUN] Would download prebuilt release binary ($ReleaseExeUrl) or compile rust-exoskeleton -> $ExePath" -ForegroundColor Yellow
   } else {
@@ -77,15 +127,13 @@ if (-not (Test-Path $ExePath) -or $BuildFromSource) {
       try {
         Write-Host "Downloading prebuilt totalcontrollerai.exe from GitHub Releases..." -ForegroundColor Cyan
         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-        $tmpExe = "$ExePath.download"
+        $tmpExe = "$ExePath.download.exe"
         Invoke-WebRequest -Uri $ReleaseExeUrl -OutFile $tmpExe
         if ((Test-Path $tmpExe) -and (Get-Item $tmpExe).Length -gt 1000000) {
-          Move-Item -Force $tmpExe $ExePath
+          Install-Exe -NewExe $tmpExe -Source "release"
           $downloaded = $true
-          Write-Host "[OK] Downloaded prebuilt binary -> $ExePath" -ForegroundColor Green
-        } else {
-          Remove-Item -Force $tmpExe -ErrorAction SilentlyContinue
         }
+        Remove-Item -Force $tmpExe -ErrorAction SilentlyContinue
       } catch {
         Write-Host "[INFO] Prebuilt release binary unavailable; falling back to local Cargo build..." -ForegroundColor Yellow
       }
@@ -98,13 +146,12 @@ if (-not (Test-Path $ExePath) -or $BuildFromSource) {
       try {
         cargo build --release -p exo-mcp -j 2
         if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
-        Copy-Item -Force "target\release\totalcontrollerai.exe" $ExePath
-        Write-Host "[OK] Compiled native binary -> $ExePath" -ForegroundColor Green
+        Install-Exe -NewExe "target\release\totalcontrollerai.exe" -Source "build"
       } finally { Pop-Location }
     }
   }
 } else {
-  Write-Host "[OK] Native binary found: $ExePath" -ForegroundColor Green
+  Write-Host "[OK] Native binary $($Installed.version) ($($Installed.sha256.Substring(0, 12))): $ExePath" -ForegroundColor Green
 }
 
 # 2. Helper to safely merge JSON mcpServers / servers entries with .tca.bak backup

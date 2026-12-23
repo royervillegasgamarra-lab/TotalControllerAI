@@ -2,15 +2,21 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
-use exo_core::checkpoint::{create_checkpoint, restore_checkpoint};
+use exo_core::checkpoint::{create_checkpoint, rollback_transaction};
 use exo_core::config::{ControlPaths, discover_external_tools, normalize_rel_path};
 use exo_core::git_info::run_git;
 use exo_core::governance::compute_intent_digest;
 use exo_core::privacy::{is_sensitive_path, redact_secrets};
+use exo_core::proc::output_with_deadline;
+use exo_core::task;
 use exo_core::workspaces::Workspace;
 use exo_core::{ExoError, Result};
 use exo_system::HeavyTaskLock;
+use regex_automata::meta::Regex;
+use regex_automata::util::syntax;
+use regex_syntax::escape;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -18,6 +24,10 @@ use crate::parser::{
     SKIP_DIR_NAMES, is_supported_js_ts, is_supported_json, is_supported_rust, resolve_target_path,
     validate_js_ts_syntax, validate_json_syntax, validate_rust_syntax,
 };
+
+/// Generous: it only exists so that a stuck search cannot hold a lane forever.
+const TOOL_DEADLINE: Duration = Duration::from_secs(60);
+const CBM_DEADLINE: Duration = Duration::from_secs(300);
 
 const READONLY_CBM_TOOLS: &[&str] = &[
     "list_projects",
@@ -184,54 +194,19 @@ fn simple_glob_matches(file_name: &str, rel_path: &str, glob_pattern: &str) -> b
     true
 }
 
-/// Detects common regex metacharacters/escapes that the literal/`|` native fallback cannot evaluate.
-pub fn pattern_has_regex_syntax(pattern: &str) -> bool {
-    const ESCAPES: &[&str] = &[
-        "\\s", "\\S", "\\d", "\\D", "\\w", "\\W", "\\b", "\\B", "\\.", "\\(", "\\)", "\\[", "\\]",
-        "\\{", "\\}", "\\+", "\\*", "\\?",
-    ];
-    if ESCAPES.iter().any(|e| pattern.contains(e)) {
-        return true;
-    }
-    if pattern.contains(".*")
-        || pattern.contains(".+")
-        || pattern.contains("(?")
-        || pattern.starts_with('^')
-        || pattern.ends_with('$')
-    {
-        return true;
-    }
-    let bytes = pattern.as_bytes();
-    for i in 0..bytes.len() {
-        if bytes[i] == b'['
-            && let Some(close_rel) = pattern[i + 1..].find(']')
-            && close_rel > 0
-            && (pattern[i + 1..i + 1 + close_rel].contains('-')
-                || pattern[i + 1..i + 1 + close_rel].starts_with('^'))
-        {
-            return true;
-        }
-    }
-    false
+/// More matches than this per file are generated code or data.
+const MAX_PER_FILE: usize = 1_000;
+
+/// Smart case, as ripgrep: a pattern in lower case ignores it.
+fn compile(pattern: &str) -> std::result::Result<Regex, String> {
+    let ignore_case = !pattern.chars().any(char::is_uppercase);
+    Regex::builder()
+        .syntax(syntax::Config::new().case_insensitive(ignore_case))
+        .build(pattern)
+        .map_err(|e| e.to_string())
 }
 
-fn line_matches_query(line: &str, query: &str, case_insensitive: bool) -> bool {
-    let alts: Vec<&str> = query.split('|').filter(|s| !s.is_empty()).collect();
-    if alts.is_empty() {
-        return false;
-    }
-    if case_insensitive {
-        let lower_line = line.to_ascii_lowercase();
-        alts.iter()
-            .any(|alt| lower_line.contains(&alt.to_ascii_lowercase()))
-    } else {
-        alts.iter().any(|alt| line.contains(alt))
-    }
-}
-
-/// Zero-dependency pure-Rust search engine fallback using `ignore::WalkBuilder`.
-/// Supports `|` alternation, smart-case matching, glob filters, 4 KB binary null-byte sniff,
-/// 2 MB file cap, `SKIP_DIR_NAMES`, and automatic `redact_secrets`.
+/// Search without ripgrep. A pattern that is not a valid expression is searched as it is.
 pub fn code_search_native_rust(
     repo: &Path,
     target_abs: &Path,
@@ -240,7 +215,14 @@ pub fn code_search_native_rust(
     cap: usize,
 ) -> Result<SearchReport> {
     let repo_canon = fs::canonicalize(repo).unwrap_or_else(|_| repo.to_path_buf());
-    let case_insensitive = !query.chars().any(|c| c.is_uppercase());
+    let mut warning = None;
+    let regex = match compile(query) {
+        Ok(regex) => regex,
+        Err(why) => {
+            warning = Some(format!("Searched literally, not a valid expression: {why}"));
+            compile(&escape(query)).map_err(ExoError::InvalidInput)?
+        }
+    };
     let glob_filter = glob.map(str::trim).filter(|s| !s.is_empty());
 
     let mut matches = Vec::new();
@@ -301,7 +283,7 @@ pub fn code_search_native_rust(
 
         let mut per_file_hits = 0usize;
         for (idx, line) in content.lines().enumerate() {
-            if line_matches_query(line, query, case_insensitive) {
+            if regex.is_match(line) {
                 total_matches += 1;
                 per_file_hits += 1;
                 if matches.len() < cap {
@@ -313,26 +295,82 @@ pub fn code_search_native_rust(
                         text: clipped,
                     });
                 }
-                if per_file_hits >= 20 {
+                if per_file_hits >= MAX_PER_FILE {
                     break;
                 }
             }
         }
     }
 
-    let warning = pattern_has_regex_syntax(query).then(|| {
-        "Native Rust fallback supports literal substrings and '|' alternation only (regex metacharacters are matched literally). Install ripgrep ('rg') in PATH or TOTALCONTROLLER_RG_BIN for full regex search.".to_string()
-    });
-
     Ok(SearchReport {
         engine: "tca-native-rust-search".to_string(),
         pattern: query.to_string(),
-        regex_supported: false,
+        regex_supported: true,
         warning,
         total_matches,
         truncated: total_matches > matches.len(),
         matches,
     })
+}
+
+/// Matches kept for paging; the total counts all of them.
+pub const MAX_COLLECTED: usize = 5_000;
+
+/// Writes matches from `offset` on, grouped by file, while they fit in `budget`. With `context`,
+/// the lines around each one too. Returns the text and where to go on.
+pub fn render_matches(
+    repo: &Path,
+    matches: &[SearchMatch],
+    offset: usize,
+    limit: usize,
+    context: usize,
+    budget: usize,
+) -> (String, Option<usize>) {
+    let mut out = String::new();
+    let mut file = "";
+    let mut lines: Vec<String> = Vec::new();
+    // Last line written of the current file, so that contexts do not repeat it.
+    let mut written = 0;
+    let end = offset.saturating_add(limit).min(matches.len());
+    let mut at = offset.min(end);
+    while at < end {
+        let hit = &matches[at];
+        let mut entry = String::new();
+        if hit.file != file {
+            entry.push_str(&format!("{}\n", hit.file));
+            written = 0;
+            if context > 0 {
+                let raw = fs::read_to_string(resolve_target_path(repo, &hit.file));
+                lines = redact_secrets(&raw.unwrap_or_default())
+                    .lines()
+                    .map(str::to_string)
+                    .collect();
+            }
+        }
+        let mut last = written.max(hit.line);
+        if context == 0 {
+            entry.push_str(&format!("  {}: {}\n", hit.line, hit.text));
+        } else {
+            let from = hit.line.saturating_sub(context).max(written + 1).max(1);
+            if from > written + 1 && written > 0 {
+                entry.push_str("  --\n");
+            }
+            last = written.max((hit.line + context).min(lines.len()));
+            for n in from..=last {
+                let line: String = lines[n - 1].chars().take(240).collect();
+                let mark = if n == hit.line { ':' } else { '-' };
+                entry.push_str(&format!("  {n}{mark} {line}\n"));
+            }
+        }
+        if !out.is_empty() && out.len() + entry.len() > budget {
+            break;
+        }
+        out.push_str(&entry);
+        file = &hit.file;
+        written = last;
+        at += 1;
+    }
+    (out, (at < matches.len()).then_some(at))
 }
 
 pub fn code_search(
@@ -361,7 +399,7 @@ pub fn code_search(
         )));
     }
 
-    let cap = max_matches.clamp(1, 200);
+    let cap = max_matches.clamp(1, MAX_COLLECTED);
     let tools = discover_external_tools();
     let Some(rg_bin) = tools.ripgrep else {
         return code_search_native_rust(repo, &target_abs, query, glob, cap);
@@ -370,7 +408,7 @@ pub fn code_search(
     let mut cmd = Command::new(&rg_bin);
     cmd.arg("--json")
         .arg("--max-count")
-        .arg("20")
+        .arg(MAX_PER_FILE.to_string())
         .arg("--glob")
         .arg("!node_modules/**")
         .arg("--glob")
@@ -402,8 +440,10 @@ pub fn code_search(
 
     cmd.arg("--").arg(query).arg(&target_abs);
 
-    let output = cmd.output()?;
-    let code = output.status.code().unwrap_or(2);
+    let output = output_with_deadline(&mut cmd, TOOL_DEADLINE)?;
+    task::check()?;
+    // ripgrep uses 1 for "no matches".
+    let code = output.exit_code.unwrap_or(2);
     if code != 0 && code != 1 {
         let stderr = redact_secrets(&String::from_utf8_lossy(&output.stderr));
         return Err(ExoError::InvalidInput(format!(
@@ -534,8 +574,9 @@ pub fn code_ast_rewrite(
     }
     preview_cmd.arg("--json=compact").arg(&target_abs);
 
-    let preview_out = preview_cmd.output()?;
-    if !preview_out.status.success() {
+    let preview_out = output_with_deadline(&mut preview_cmd, TOOL_DEADLINE)?;
+    task::check()?;
+    if !preview_out.success {
         let stderr = redact_secrets(&String::from_utf8_lossy(&preview_out.stderr));
         return Err(ExoError::InvalidInput(format!(
             "ast-grep failed: {}",
@@ -638,7 +679,7 @@ pub fn code_ast_rewrite(
                     if let Some(v) = check
                         && !v.valid
                     {
-                        let _ = restore_checkpoint(paths, &cp_id);
+                        rollback_transaction(paths, &cp_id)?;
                         return Err(ExoError::InvalidInput(format!(
                             "AST rewrite broke syntax in {rel} (rolled back checkpoint {cp_id}): {}",
                             v.errors.join("; ")
@@ -660,7 +701,7 @@ pub fn code_ast_rewrite(
             })
         }
         Ok(res) => {
-            let _ = restore_checkpoint(paths, &cp_id);
+            rollback_transaction(paths, &cp_id)?;
             let stderr = redact_secrets(&String::from_utf8_lossy(&res.stderr));
             Err(ExoError::InvalidInput(format!(
                 "ast-grep apply failed (rolled back): {}",
@@ -668,7 +709,7 @@ pub fn code_ast_rewrite(
             )))
         }
         Err(err) => {
-            let _ = restore_checkpoint(paths, &cp_id);
+            rollback_transaction(paths, &cp_id)?;
             Err(ExoError::Io(err))
         }
     }
@@ -735,15 +776,18 @@ pub fn query_codebase_memory(
             .to_string()
     });
 
-    let output = Command::new(&cbm_bin)
-        .args(["cli", "--json", tool, &args_str])
-        .env("CBM_ALLOWED_ROOT", &workspace.path)
-        .env("CBM_CACHE_DIR", &cbm_cache_dir)
-        .env("CBM_DIAGNOSTICS", "false")
-        .output()?;
+    let output = output_with_deadline(
+        Command::new(&cbm_bin)
+            .args(["cli", "--json", tool, &args_str])
+            .env("CBM_ALLOWED_ROOT", &workspace.path)
+            .env("CBM_CACHE_DIR", &cbm_cache_dir)
+            .env("CBM_DIAGNOSTICS", "false"),
+        CBM_DEADLINE,
+    )?;
+    task::check()?;
 
     let stdout_clean = redact_secrets(&String::from_utf8_lossy(&output.stdout));
-    if !output.status.success() {
+    if !output.success {
         let stderr_clean = redact_secrets(&String::from_utf8_lossy(&output.stderr));
         return Err(ExoError::InvalidInput(format!(
             "codebase-memory-mcp failed: {} {}",
@@ -771,13 +815,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn detects_regex_metacharacters_without_flagging_plain_alternation() {
-        assert!(pattern_has_regex_syntax(r"unsafe\s*\{"));
-        assert!(pattern_has_regex_syntax(r"fn\s+foo"));
-        assert!(pattern_has_regex_syntax("^pub fn"));
-        assert!(pattern_has_regex_syntax("foo.*bar"));
-        assert!(pattern_has_regex_syntax("[a-z]+"));
-        assert!(!pattern_has_regex_syntax("run_governed_command"));
-        assert!(!pattern_has_regex_syntax("unwrap()|panic!|TODO|FIXME"));
+    fn expressions_paging_and_context() {
+        let repo = std::env::temp_dir().join(format!("tca_search_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&repo);
+        fs::create_dir_all(&repo).expect("dir");
+        fs::write(
+            repo.join("a.txt"),
+            "one\nfn  foo()\nthree\nfour\nfn bar()\n",
+        )
+        .expect("a");
+        let find = |q: &str| code_search_native_rust(&repo, &repo, q, None, 100).expect("search");
+        let found = find(r"fn\s+\w+");
+        assert_eq!(found.total_matches, 2);
+        // Not an expression: searched as written, and said so.
+        assert_eq!(find("foo(").total_matches, 1);
+        assert!(find("foo(").warning.is_some());
+
+        let (text, next) = render_matches(&repo, &found.matches, 0, 1, 0, 9_000);
+        assert_eq!((text.as_str(), next), ("a.txt\n  2: fn  foo()\n", Some(1)));
+        let (text, next) = render_matches(&repo, &found.matches, 0, 9, 1, 9_000);
+        assert_eq!(
+            text,
+            "a.txt\n  1- one\n  2: fn  foo()\n  3- three\n  4- four\n  5: fn bar()\n"
+        );
+        assert_eq!(next, None);
+        let _ = fs::remove_dir_all(&repo);
     }
 }

@@ -5,11 +5,20 @@ use std::time::Instant;
 
 use exo_core::config::{ControlPaths, normalize_rel_path};
 use exo_core::git_info::{find_git_root, run_git, sha256_file};
+use exo_core::privacy::elide_middle;
+use exo_core::proc::strip_ansi;
+use exo_core::results::store_result;
+use exo_core::task::{self, Phase};
 use exo_core::workspaces::Workspace;
 use exo_system::{HeavyTaskLock, RamAdmissionMode, check_ram_admission};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::condense::fit;
+use crate::diagnostics::{
+    Diagnostic, parse_eslint, parse_libtest, parse_mypy, parse_node_tap, parse_pytest, parse_ruff,
+    parse_rustc, parse_tsc, parse_vitest,
+};
 use crate::graph::{
     build_import_graph_cached, collect_transitive_tests, detect_boundary_violations, is_test_rel,
 };
@@ -63,6 +72,12 @@ pub struct VerifyOptions {
     pub skip_lint: bool,
     pub skip_arch: bool,
     pub skip_tsc: bool,
+    /// Types without lint, where they are different commands.
+    pub check_types: bool,
+    /// Every test of the project instead of the ones the changes can affect.
+    pub all_tests: bool,
+    /// Does not run the tests when a cheaper check has already failed.
+    pub stop_early: bool,
     pub ast_cache_dir: Option<PathBuf>,
     pub control_paths: Option<ControlPaths>,
     pub seed: Option<u64>,
@@ -71,17 +86,53 @@ pub struct VerifyOptions {
     pub max_mutants: Option<usize>,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TscDiagnostic {
-    pub file: String,
-    pub line: usize,
-    pub col: usize,
-    pub code: String,
-    pub message: String,
+/// Tests a run reported. Zero passed and zero failed means that nothing was tested.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TestCount {
+    pub passed: usize,
+    pub failed: usize,
+    pub ignored: usize,
 }
 
-#[derive(Debug, Clone, Serialize)]
+impl TestCount {
+    pub fn ran(self) -> usize {
+        self.passed + self.failed
+    }
+}
+
+fn count_libtest(out: &str) -> TestCount {
+    let mut sum = TestCount::default();
+    for suite in out.lines().filter(|l| l.starts_with("test result: ")) {
+        let suite = count_words(suite);
+        sum.passed += suite.passed;
+        sum.failed += suite.failed;
+        sum.ignored += suite.ignored;
+    }
+    sum
+}
+
+/// `3 failed, 4 passed, 1 skipped in 0.1s` (pytest) or `Tests  3 failed | 4 passed (7)` (Vitest).
+fn count_words(line: &str) -> TestCount {
+    let words: Vec<&str> = line
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let mut sum = TestCount::default();
+    for pair in words.windows(2) {
+        let Ok(n) = pair[0].parse::<usize>() else {
+            continue;
+        };
+        match pair[1] {
+            "passed" => sum.passed += n,
+            "failed" | "error" | "errors" => sum.failed += n,
+            "skipped" | "ignored" | "todo" | "xfailed" => sum.ignored += n,
+            _ => {}
+        }
+    }
+    sum
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VerifyStepResult {
     pub step: String,
@@ -93,13 +144,21 @@ pub struct VerifyStepResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_count: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub diagnostics: Option<Vec<TscDiagnostic>>,
+    pub diagnostics: Option<Vec<Diagnostic>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub suites: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tests: Option<TestCount>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub summary: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// Where to read the full output of a failed step (`tca_sys_and_memory`, `domain: "result"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result_id: Option<String>,
+    /// That output until it is stored.
+    #[serde(skip)]
+    raw: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -121,12 +180,73 @@ pub struct VerifyReport {
     pub oracle: Option<Value>,
 }
 
+impl VerifyReport {
+    /// Whether some test was really run.
+    pub fn tested(&self) -> bool {
+        self.steps
+            .iter()
+            .any(|s| s.tests.is_some_and(|t| t.passed + t.failed > 0))
+    }
+}
+
 struct CmdRun {
     ok: bool,
     exit_code: i32,
     ms: u64,
     stdout: String,
     stderr: String,
+}
+
+const STEP_TIMED_OUT: i32 = -124;
+/// Raw output attached to a failed step when its diagnostics do not tell the whole story.
+const MAX_DETAIL_BYTES: usize = 6_000;
+
+impl CmdRun {
+    fn combined(&self) -> String {
+        format!("{}\n{}", self.stdout, self.stderr)
+            .trim()
+            .to_string()
+    }
+}
+
+impl VerifyStepResult {
+    /// Attaches what went wrong. Raw output is added only when no parser could locate every
+    /// failure, so nothing is lost and nothing is sent twice.
+    fn with_failure(mut self, run: &CmdRun, mut found: Vec<Diagnostic>) -> Self {
+        if run.ok {
+            return self;
+        }
+        if found.is_empty()
+            || run.exit_code == STEP_TIMED_OUT
+            || found.iter().any(|d| d.file.is_none())
+        {
+            self.detail = Some(fit(&run.combined(), MAX_DETAIL_BYTES).0);
+        }
+        self.raw = Some(run.combined()).filter(|raw| self.detail.as_ref() != Some(raw));
+        if run.exit_code == STEP_TIMED_OUT {
+            let first = run.stderr.lines().next().unwrap_or("Step timed out");
+            found.insert(0, Diagnostic::new(first));
+        }
+        if !found.is_empty() {
+            self.error_count = Some(found.len());
+            self.diagnostics = Some(found);
+        }
+        self
+    }
+
+    /// Short reason for scoreboards: the first located failures, else whatever the step reported.
+    pub fn failure_brief(&self) -> String {
+        if let Some(found) = self.diagnostics.as_ref().filter(|d| !d.is_empty()) {
+            let shown: Vec<String> = found.iter().take(3).map(Diagnostic::brief).collect();
+            return shown.join("; ");
+        }
+        let text = self
+            .detail
+            .clone()
+            .or_else(|| self.summary.as_ref().map(|s| s.join("; ")))
+            .unwrap_or_else(|| "failed".to_string());
+        elide_middle(&text, 600).0
+    }
 }
 
 fn verify_step_timeout_ms() -> u64 {
@@ -137,7 +257,36 @@ fn verify_step_timeout_ms() -> u64 {
         .unwrap_or(DEFAULT_VERIFY_STEP_TIMEOUT_MS)
 }
 
+/// Phase and label of a checker, from the program and arguments that start it.
+fn announce_step(program: &Path, args: &[String]) {
+    let line = std::iter::once(task::short_name(&program.to_string_lossy()).to_string())
+        .chain(args.iter().take(4).cloned())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    let has = |word: &str| line.contains(word);
+    let (phase, label) = if has("cargo") && has(" test") {
+        (Phase::Test, "cargo test")
+    } else if has("clippy") {
+        (Phase::Compile, "cargo clippy")
+    } else if has("cargo") {
+        (Phase::Compile, "Revisando formato")
+    } else if has("vitest") {
+        (Phase::Test, "Vitest")
+    } else if has("pytest") {
+        (Phase::Test, "pytest")
+    } else if has("tsc") || has("mypy") {
+        (Phase::Compile, "Comprobando tipos")
+    } else if has("eslint") || has("ruff") || has("prettier") {
+        (Phase::Compile, "Revisando estilo")
+    } else {
+        (Phase::Compile, "Comprobando reglas")
+    };
+    task::report(phase, label, None);
+}
+
 fn run_step_cmd_timeout(program: &Path, args: &[String], cwd: &Path, timeout_ms: u64) -> CmdRun {
+    announce_step(program, args);
     let out = run_cmd_with_timeout(program, args, cwd, timeout_ms);
     let stderr = if out.timed_out {
         if out.stderr.is_empty() {
@@ -153,7 +302,11 @@ fn run_step_cmd_timeout(program: &Path, args: &[String], cwd: &Path, timeout_ms:
     };
     CmdRun {
         ok: out.ok,
-        exit_code: if out.timed_out { -124 } else { out.exit_code },
+        exit_code: if out.timed_out {
+            STEP_TIMED_OUT
+        } else {
+            out.exit_code
+        },
         ms: out.ms,
         stdout: out.stdout,
         stderr,
@@ -211,36 +364,6 @@ fn resolve_repo_bin(repo: &Path, rel_bin: &str) -> Option<PathBuf> {
     full.is_file().then_some(full)
 }
 
-fn parse_tsc_diagnostics(output: &str) -> Vec<TscDiagnostic> {
-    let mut out = Vec::new();
-    for line in output.lines() {
-        let trimmed = line.trim();
-        let Some((head, rest)) = trimmed.split_once("): error ") else {
-            continue;
-        };
-        let Some((file_part, pos_part)) = head.rsplit_once('(') else {
-            continue;
-        };
-        let Some((line_s, col_s)) = pos_part.split_once(',') else {
-            continue;
-        };
-        let Some((code_s, msg_s)) = rest.split_once(": ") else {
-            continue;
-        };
-        let (Ok(line_n), Ok(col_n)) = (line_s.parse::<usize>(), col_s.parse::<usize>()) else {
-            continue;
-        };
-        out.push(TscDiagnostic {
-            file: file_part.replace('\\', "/"),
-            line: line_n,
-            col: col_n,
-            code: code_s.trim().to_string(),
-            message: msg_s.trim().to_string(),
-        });
-    }
-    out
-}
-
 fn collect_changed_files(repo: &Path) -> Vec<String> {
     let Some(git_root) = find_git_root(repo) else {
         return Vec::new();
@@ -277,10 +400,16 @@ fn collect_changed_files(repo: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// A cheaper check failed already, and the caller prefers to know it now.
+fn stop_here(opts: &VerifyOptions, steps: &[VerifyStepResult]) -> bool {
+    opts.stop_early && steps.iter().any(|s| !s.ok)
+}
+
 fn run_python_verify(
     workspace: &Workspace,
     repo: &Path,
     opts: &VerifyOptions,
+    target_files: &[String],
     degraded_for_ram: bool,
     steps: &mut Vec<VerifyStepResult>,
 ) {
@@ -301,40 +430,47 @@ fn run_python_verify(
             .rev()
             .map(ToString::to_string)
             .collect();
-        steps.push(VerifyStepResult {
-            step: "python-architecture".to_string(),
-            ok: r.ok,
-            exit_code: r.exit_code,
-            ms: r.ms,
-            files_checked: None,
-            error_count: None,
-            diagnostics: None,
-            suites: None,
-            summary: (!tail.is_empty()).then_some(tail),
-            detail: (!r.ok).then(|| {
-                format!("{}\n{}", r.stdout, r.stderr)
-                    .chars()
-                    .take(1000)
-                    .collect()
-            }),
-        });
+        steps.push(
+            VerifyStepResult {
+                step: "python-architecture".to_string(),
+                ok: r.ok,
+                exit_code: r.exit_code,
+                ms: r.ms,
+                summary: (!tail.is_empty()).then_some(tail),
+                ..Default::default()
+            }
+            .with_failure(&r, Vec::new()),
+        );
+    }
+
+    let mut tests = opts.tests.clone();
+    if tests.is_empty() && opts.auto_tests && !opts.all_tests {
+        let graph = build_import_graph_cached(repo, opts.ast_cache_dir.as_deref());
+        let mut found = BTreeSet::new();
+        for file in target_files.iter().filter(|f| f.ends_with(".py")) {
+            if is_test_rel(file) {
+                found.insert(file.clone());
+            } else {
+                let (direct, transitive) = collect_transitive_tests(&graph, file);
+                found.extend(direct.into_iter().chain(transitive));
+            }
+        }
+        tests = found.into_iter().take(12).collect();
     }
 
     let venv_ruff = repo.join(".venv").join("Scripts").join("ruff.exe");
     if !opts.skip_lint && venv_ruff.is_file() {
         let r = run_step_cmd(&venv_ruff, &["check".to_string(), ".".to_string()], repo);
-        steps.push(VerifyStepResult {
-            step: "ruff".to_string(),
-            ok: r.ok,
-            exit_code: r.exit_code,
-            ms: r.ms,
-            files_checked: None,
-            error_count: None,
-            diagnostics: None,
-            suites: None,
-            summary: None,
-            detail: (!r.ok).then(|| r.stdout.chars().take(1000).collect()),
-        });
+        steps.push(
+            VerifyStepResult {
+                step: "ruff".to_string(),
+                ok: r.ok,
+                exit_code: r.exit_code,
+                ms: r.ms,
+                ..Default::default()
+            }
+            .with_failure(&r, parse_ruff(&r.stdout)),
+        );
     }
 
     if !opts.skip_tsc && !degraded_for_ram && repo.join("src").is_dir() {
@@ -343,37 +479,104 @@ fn run_python_verify(
             &["-m".to_string(), "mypy".to_string(), "src".to_string()],
             repo,
         );
-        steps.push(VerifyStepResult {
-            step: "mypy".to_string(),
-            ok: r.ok,
-            exit_code: r.exit_code,
-            ms: r.ms,
-            files_checked: None,
-            error_count: None,
-            diagnostics: None,
-            suites: None,
-            summary: None,
-            detail: (!r.ok).then(|| r.stdout.chars().take(1000).collect()),
-        });
+        steps.push(
+            VerifyStepResult {
+                step: "mypy".to_string(),
+                ok: r.ok,
+                exit_code: r.exit_code,
+                ms: r.ms,
+                ..Default::default()
+            }
+            .with_failure(&r, parse_mypy(&r.stdout)),
+        );
     }
 
-    if !opts.tests.is_empty() && !degraded_for_ram {
+    if (!tests.is_empty() || opts.all_tests) && !degraded_for_ram && !stop_here(opts, steps) {
         let mut args = vec!["-m".to_string(), "pytest".to_string(), "-q".to_string()];
-        args.extend(opts.tests.iter().cloned());
+        // Compact tracebacks that still carry every location, whatever the project configures.
+        args.extend(["--tb=short", "--color=no", "-rfE"].map(String::from));
+        args.extend(tests.iter().cloned());
         let r = run_step_cmd(&py_bin, &args, repo);
-        steps.push(VerifyStepResult {
-            step: "pytest".to_string(),
-            ok: r.ok,
-            exit_code: r.exit_code,
-            ms: r.ms,
-            files_checked: None,
-            error_count: None,
-            diagnostics: None,
-            suites: Some(opts.tests.clone()),
-            summary: None,
-            detail: (!r.ok).then(|| r.stdout.chars().take(1000).collect()),
-        });
+        let summary = r.stdout.lines().rev().find(|l| l.contains(" in "));
+        steps.push(
+            VerifyStepResult {
+                step: "pytest".to_string(),
+                ok: r.ok,
+                exit_code: r.exit_code,
+                ms: r.ms,
+                suites: (!tests.is_empty()).then_some(tests),
+                tests: Some(count_words(summary.unwrap_or(""))),
+                ..Default::default()
+            }
+            .with_failure(&r, parse_pytest(&r.stdout)),
+        );
     }
+}
+
+/// Jest, or the runner that comes with Node, for projects without Vitest.
+/// Without suites, all the tests of the project.
+fn run_plain_js_tests(repo: &Path, node: &Path, suites: &[String]) -> Option<VerifyStepResult> {
+    let named = |step: &str, r: &CmdRun, tests: TestCount| VerifyStepResult {
+        step: step.to_string(),
+        ok: r.ok,
+        exit_code: r.exit_code,
+        ms: r.ms,
+        suites: (!suites.is_empty()).then(|| suites.to_vec()),
+        tests: Some(tests),
+        ..Default::default()
+    };
+    if let Some(jest) = resolve_repo_bin(repo, "jest/bin/jest.js") {
+        let mut args = vec![jest.to_string_lossy().to_string(), "--colors=false".into()];
+        args.extend(suites.iter().cloned());
+        let r = run_step_cmd(node, &args, repo);
+        let said = strip_ansi(&r.combined());
+        let count = said.lines().rev().find(|l| l.starts_with("Tests:"));
+        let step = named("jest", &r, count.map(count_words).unwrap_or_default());
+        return Some(step.with_failure(&r, Vec::new()));
+    }
+    let uses_node =
+        |rel: &str| fs::read_to_string(repo.join(rel)).is_ok_and(|t| t.contains("node:test"));
+    let mut files: Vec<String> = suites.iter().filter(|s| uses_node(s)).cloned().collect();
+    if suites.is_empty() {
+        files = crate::parser::walk_code_files(repo)
+            .iter()
+            .filter_map(|p| p.strip_prefix(repo).ok().map(normalize_rel_path))
+            .filter(|rel| is_test_rel(rel) && uses_node(rel))
+            .take(200)
+            .collect();
+    }
+    if files.is_empty() {
+        return None;
+    }
+    let mut args = vec!["--test".to_string(), "--test-reporter=tap".to_string()];
+    args.extend(files);
+    let r = run_step_cmd(node, &args, repo);
+    let total = |key: &str| {
+        let mut lines = r.stdout.lines().rev();
+        lines
+            .find_map(|l| l.strip_prefix(key)?.trim().parse().ok())
+            .unwrap_or(0)
+    };
+    let count = TestCount {
+        passed: total("# pass "),
+        failed: total("# fail "),
+        ignored: total("# skipped "),
+    };
+    let step = named("node-test", &r, count);
+    let mut found = parse_node_tap(&r.stdout);
+    let real = fs::canonicalize(repo).unwrap_or_else(|_| repo.to_path_buf());
+    let real = real.to_string_lossy().replace('\\', "/");
+    let real = real.trim_start_matches("//?/").to_lowercase();
+    for file in found.iter_mut().filter_map(|d| d.file.as_mut()) {
+        let own = fs::canonicalize(&*file)
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|_| file.clone());
+        let own = own.trim_start_matches("//?/");
+        if own.to_lowercase().starts_with(&real) && own.is_char_boundary(real.len()) {
+            *file = own[real.len()..].trim_start_matches('/').to_string();
+        }
+    }
+    Some(step.with_failure(&r, found))
 }
 
 fn read_cargo_package_name(cargo_toml: &Path) -> Option<String> {
@@ -480,23 +683,16 @@ fn run_rust_verify(
             ]
         };
         let r = run_step_cmd_timeout(&cargo_bin, &args, repo, step_timeout.min(30_000));
-        steps.push(VerifyStepResult {
-            step: "cargo-fmt".to_string(),
-            ok: r.ok,
-            exit_code: r.exit_code,
-            ms: r.ms,
-            files_checked: None,
-            error_count: None,
-            diagnostics: None,
-            suites: None,
-            summary: None,
-            detail: (!r.ok).then(|| {
-                format!("{}\n{}", r.stdout, r.stderr)
-                    .chars()
-                    .take(800)
-                    .collect()
-            }),
-        });
+        steps.push(
+            VerifyStepResult {
+                step: "cargo-fmt".to_string(),
+                ok: r.ok,
+                exit_code: r.exit_code,
+                ms: r.ms,
+                ..Default::default()
+            }
+            .with_failure(&r, Vec::new()),
+        );
     }
     if !opts.skip_lint && !degraded_for_ram {
         let mut args = vec!["clippy".to_string()];
@@ -515,24 +711,45 @@ fn run_rust_verify(
             "warnings".to_string(),
         ]);
         let r = run_step_cmd_timeout(&cargo_bin, &args, repo, step_timeout);
-        steps.push(VerifyStepResult {
-            step: "cargo-clippy".to_string(),
-            ok: r.ok,
-            exit_code: r.exit_code,
-            ms: r.ms,
-            files_checked: None,
-            error_count: None,
-            diagnostics: None,
-            suites: (!crate_list.is_empty()).then(|| crate_list.clone()),
-            summary: None,
-            detail: (!r.ok).then(|| r.stderr.chars().take(1200).collect()),
-        });
+        steps.push(
+            VerifyStepResult {
+                step: "cargo-clippy".to_string(),
+                ok: r.ok,
+                exit_code: r.exit_code,
+                ms: r.ms,
+                suites: (!crate_list.is_empty()).then(|| crate_list.clone()),
+                ..Default::default()
+            }
+            .with_failure(&r, parse_rustc(&r.stderr)),
+        );
     }
-    if (opts.auto_tests || !opts.tests.is_empty() || opts.target_expr.is_some())
-        && !degraded_for_ram
-    {
-        let mut args = vec!["test".to_string()];
+    if opts.skip_lint && opts.check_types && !degraded_for_ram {
+        let mut args = vec!["check".to_string(), "--all-targets".to_string()];
         if crate_list.is_empty() {
+            args.push("--workspace".to_string());
+        }
+        for c in &crate_list {
+            args.extend(["-p".to_string(), c.clone()]);
+        }
+        let r = run_step_cmd_timeout(&cargo_bin, &args, repo, step_timeout);
+        steps.push(
+            VerifyStepResult {
+                step: "cargo-check".to_string(),
+                ok: r.ok,
+                exit_code: r.exit_code,
+                ms: r.ms,
+                ..Default::default()
+            }
+            .with_failure(&r, parse_rustc(&r.stderr)),
+        );
+    }
+    if (opts.auto_tests || opts.all_tests || !opts.tests.is_empty() || opts.target_expr.is_some())
+        && !degraded_for_ram
+        && !stop_here(opts, steps)
+    {
+        // Without `--no-fail-fast` cargo stops at the first failing binary and hides the rest.
+        let mut args = vec!["test".to_string(), "--no-fail-fast".to_string()];
+        if crate_list.is_empty() || opts.all_tests {
             args.push("--workspace".to_string());
         } else {
             for c in &crate_list {
@@ -540,35 +757,42 @@ fn run_rust_verify(
                 args.push(c.clone());
             }
         }
-        if let Some(first_filter) = test_filters.first() {
-            args.push(first_filter.clone());
+        // cargo itself takes a single filter; libtest accepts all of them after `--`.
+        if !test_filters.is_empty() {
+            args.push("--".to_string());
+            args.extend(test_filters.iter().cloned());
         }
         let r = run_step_cmd_timeout(&cargo_bin, &args, repo, step_timeout);
-        let detail_raw = if r.stdout.is_empty() {
-            r.stderr.clone()
-        } else if r.stderr.is_empty() {
-            r.stdout.clone()
-        } else {
-            format!("{}\n{}", r.stdout, r.stderr)
-        };
+        let mut found = parse_libtest(&r.stdout);
+        found.extend(parse_rustc(&r.stderr));
         let mut applied_suites = crate_list;
         applied_suites.extend(test_filters);
-        steps.push(VerifyStepResult {
-            step: "cargo-test".to_string(),
-            ok: r.ok,
-            exit_code: r.exit_code,
-            ms: r.ms,
-            files_checked: None,
-            error_count: None,
-            diagnostics: None,
-            suites: (!applied_suites.is_empty()).then_some(applied_suites),
-            summary: None,
-            detail: (!r.ok).then(|| detail_raw.chars().take(1200).collect()),
-        });
+        steps.push(
+            VerifyStepResult {
+                step: "cargo-test".to_string(),
+                ok: r.ok,
+                exit_code: r.exit_code,
+                ms: r.ms,
+                suites: (!applied_suites.is_empty()).then_some(applied_suites),
+                tests: Some(count_libtest(&r.stdout)),
+                ..Default::default()
+            }
+            .with_failure(&r, found),
+        );
     }
 }
 
 pub fn run_verify_pipeline(workspace: &Workspace, opts: &VerifyOptions) -> VerifyReport {
+    let mut report = run_verify_steps(workspace, opts);
+    for step in &mut report.steps {
+        if let (Some(raw), Some(paths)) = (step.raw.take(), &opts.control_paths) {
+            step.result_id = store_result(paths, &raw).ok();
+        }
+    }
+    report
+}
+
+fn run_verify_steps(workspace: &Workspace, opts: &VerifyOptions) -> VerifyReport {
     let started_all = Instant::now();
     let repo = Path::new(&workspace.path);
     let profile_str = opts.profile.as_str().to_string();
@@ -599,13 +823,12 @@ pub fn run_verify_pipeline(workspace: &Workspace, opts: &VerifyOptions) -> Verif
                         ms: rep.elapsed_ms,
                         files_checked: Some(opts.files.len()),
                         error_count: (!pass).then_some(1),
-                        diagnostics: None,
-                        suites: None,
                         summary: Some(vec![format!(
                             "tested={} seed={} falsified={}",
                             rep.cases_tested, rep.seed, rep.falsified
                         )]),
                         detail: rep.failure_detail,
+                        ..Default::default()
                     });
                     pass
                 }
@@ -615,12 +838,9 @@ pub fn run_verify_pipeline(workspace: &Workspace, opts: &VerifyOptions) -> Verif
                         ok: false,
                         exit_code: -1,
                         ms: started_all.elapsed().as_millis() as u64,
-                        files_checked: None,
                         error_count: Some(1),
-                        diagnostics: None,
-                        suites: None,
-                        summary: None,
                         detail: Some(err.to_string()),
+                        ..Default::default()
                     });
                     false
                 }
@@ -650,10 +870,9 @@ pub fn run_verify_pipeline(workspace: &Workspace, opts: &VerifyOptions) -> Verif
                         ms: rep.elapsed_ms,
                         files_checked: Some(opts.files.len()),
                         error_count: (!rep.ok).then_some(1),
-                        diagnostics: None,
-                        suites: None,
                         summary,
                         detail: rep.error,
+                        ..Default::default()
                     });
                     rep.ok
                 }
@@ -663,12 +882,9 @@ pub fn run_verify_pipeline(workspace: &Workspace, opts: &VerifyOptions) -> Verif
                         ok: false,
                         exit_code: -1,
                         ms: started_all.elapsed().as_millis() as u64,
-                        files_checked: None,
                         error_count: Some(1),
-                        diagnostics: None,
-                        suites: None,
-                        summary: None,
                         detail: Some(err.to_string()),
+                        ..Default::default()
                     });
                     false
                 }
@@ -704,13 +920,12 @@ pub fn run_verify_pipeline(workspace: &Workspace, opts: &VerifyOptions) -> Verif
                             ms: rep.elapsed_ms,
                             files_checked: Some(1),
                             error_count: (rep.survived > 0).then_some(rep.survived),
-                            diagnostics: None,
                             suites: Some(rep.test_suites.clone()),
                             summary: Some(vec![format!(
                                 "score={}% killed={} survived={} timedOut={}",
                                 rep.mutation_score_pct, rep.killed, rep.survived, rep.timed_out
                             )]),
-                            detail: None,
+                            ..Default::default()
                         });
                         rep.ok
                     }
@@ -720,12 +935,9 @@ pub fn run_verify_pipeline(workspace: &Workspace, opts: &VerifyOptions) -> Verif
                             ok: false,
                             exit_code: -1,
                             ms: started_all.elapsed().as_millis() as u64,
-                            files_checked: None,
                             error_count: Some(1),
-                            diagnostics: None,
-                            suites: None,
-                            summary: None,
                             detail: Some(err.to_string()),
+                            ..Default::default()
                         });
                         false
                     }
@@ -774,15 +986,12 @@ pub fn run_verify_pipeline(workspace: &Workspace, opts: &VerifyOptions) -> Verif
                 ok: false,
                 exit_code: -2,
                 ms: 1,
-                files_checked: None,
                 error_count: Some(1),
-                diagnostics: None,
-                suites: None,
-                summary: None,
                 detail: Some(format!(
                     "Critical RAM pressure ({} MB free < 380 MB); heavy verify blocked to prevent OS OOM",
                     ram.free_ram_mb
                 )),
+                ..Default::default()
             }],
             oracle: None,
         };
@@ -820,41 +1029,45 @@ pub fn run_verify_pipeline(workspace: &Workspace, opts: &VerifyOptions) -> Verif
         ];
         args.extend(inv.frozen_files.iter().cloned());
         let r = run_step_cmd(git_bin, &args, repo);
-        steps.push(VerifyStepResult {
-            step: "frozen-files".to_string(),
-            ok: r.ok,
-            exit_code: r.exit_code,
-            ms: r.ms,
-            files_checked: Some(inv.frozen_files.len()),
-            error_count: None,
-            diagnostics: None,
-            suites: None,
-            summary: None,
-            detail: (!r.ok).then(|| r.stdout.chars().take(600).collect()),
-        });
+        steps.push(
+            VerifyStepResult {
+                step: "frozen-files".to_string(),
+                ok: r.ok,
+                exit_code: r.exit_code,
+                ms: r.ms,
+                files_checked: Some(inv.frozen_files.len()),
+                ..Default::default()
+            }
+            .with_failure(&r, Vec::new()),
+        );
     }
 
     // Shared Step B: Git whitespace / conflict marker check
     if is_git {
         let args = vec!["diff".to_string(), "--check".to_string()];
         let r = run_step_cmd(git_bin, &args, repo);
-        steps.push(VerifyStepResult {
-            step: "git-diff-check".to_string(),
-            ok: r.ok,
-            exit_code: r.exit_code,
-            ms: r.ms,
-            files_checked: None,
-            error_count: None,
-            diagnostics: None,
-            suites: None,
-            summary: None,
-            detail: (!r.ok).then(|| r.stdout.chars().take(600).collect()),
-        });
+        steps.push(
+            VerifyStepResult {
+                step: "git-diff-check".to_string(),
+                ok: r.ok,
+                exit_code: r.exit_code,
+                ms: r.ms,
+                ..Default::default()
+            }
+            .with_failure(&r, Vec::new()),
+        );
     }
 
     // Dispatch polymorphic engine verification
     if workspace.kind.starts_with("python") || repo.join("pyproject.toml").is_file() {
-        run_python_verify(workspace, repo, opts, degraded_for_ram, &mut steps);
+        run_python_verify(
+            workspace,
+            repo,
+            opts,
+            &target_files,
+            degraded_for_ram,
+            &mut steps,
+        );
     } else if workspace.kind.starts_with("rust") || repo.join("Cargo.toml").is_file() {
         run_rust_verify(repo, opts, &target_files, degraded_for_ram, &mut steps);
     } else {
@@ -877,10 +1090,8 @@ pub fn run_verify_pipeline(workspace: &Workspace, opts: &VerifyOptions) -> Verif
                 ms: t_graph.elapsed().as_millis() as u64,
                 files_checked: Some(code_files.len()),
                 error_count: Some(violations.len()),
-                diagnostics: None,
-                suites: None,
                 summary: (!violations.is_empty()).then_some(violations),
-                detail: None,
+                ..Default::default()
             });
             Some(g)
         } else {
@@ -903,23 +1114,17 @@ pub fn run_verify_pipeline(workspace: &Workspace, opts: &VerifyOptions) -> Verif
             ];
             args.extend(code_files.iter().cloned());
             let r = run_step_cmd(&node_bin, &args, repo);
-            let msg = if r.stderr.is_empty() {
-                &r.stdout
-            } else {
-                &r.stderr
-            };
-            steps.push(VerifyStepResult {
-                step: "prettier".to_string(),
-                ok: r.ok,
-                exit_code: r.exit_code,
-                ms: r.ms,
-                files_checked: Some(code_files.len()),
-                error_count: None,
-                diagnostics: None,
-                suites: None,
-                summary: None,
-                detail: (!r.ok).then(|| msg.chars().take(800).collect()),
-            });
+            steps.push(
+                VerifyStepResult {
+                    step: "prettier".to_string(),
+                    ok: r.ok,
+                    exit_code: r.exit_code,
+                    ms: r.ms,
+                    files_checked: Some(code_files.len()),
+                    ..Default::default()
+                }
+                .with_failure(&r, Vec::new()),
+            );
         }
 
         // ESLint --max-warnings 0
@@ -934,23 +1139,17 @@ pub fn run_verify_pipeline(workspace: &Workspace, opts: &VerifyOptions) -> Verif
             ];
             args.extend(code_files.iter().cloned());
             let r = run_step_cmd(&node_bin, &args, repo);
-            let msg = if r.stdout.is_empty() {
-                &r.stderr
-            } else {
-                &r.stdout
-            };
-            steps.push(VerifyStepResult {
-                step: "eslint".to_string(),
-                ok: r.ok,
-                exit_code: r.exit_code,
-                ms: r.ms,
-                files_checked: Some(code_files.len()),
-                error_count: None,
-                diagnostics: None,
-                suites: None,
-                summary: None,
-                detail: (!r.ok).then(|| msg.chars().take(1200).collect()),
-            });
+            steps.push(
+                VerifyStepResult {
+                    step: "eslint".to_string(),
+                    ok: r.ok,
+                    exit_code: r.exit_code,
+                    ms: r.ms,
+                    files_checked: Some(code_files.len()),
+                    ..Default::default()
+                }
+                .with_failure(&r, parse_eslint(&r.stdout)),
+            );
         }
 
         // Architecture boundaries script
@@ -966,18 +1165,17 @@ pub fn run_verify_pipeline(workspace: &Workspace, opts: &VerifyOptions) -> Verif
                 .last()
                 .map(|s| vec![s.to_string()])
                 .unwrap_or_default();
-            steps.push(VerifyStepResult {
-                step: "architecture".to_string(),
-                ok: r.ok,
-                exit_code: r.exit_code,
-                ms: r.ms,
-                files_checked: None,
-                error_count: None,
-                diagnostics: None,
-                suites: None,
-                summary: Some(last_line),
-                detail: (!r.ok).then(|| r.stderr.chars().take(1000).collect()),
-            });
+            steps.push(
+                VerifyStepResult {
+                    step: "architecture".to_string(),
+                    ok: r.ok,
+                    exit_code: r.exit_code,
+                    ms: r.ms,
+                    summary: Some(last_line),
+                    ..Default::default()
+                }
+                .with_failure(&r, Vec::new()),
+            );
         }
 
         // TypeScript compiler check (`tsc --noEmit`), skipped automatically if RAM degraded
@@ -988,25 +1186,17 @@ pub fn run_verify_pipeline(workspace: &Workspace, opts: &VerifyOptions) -> Verif
         {
             let args = vec![tsc.to_string_lossy().to_string(), "--noEmit".to_string()];
             let r = run_step_cmd(&node_bin, &args, repo);
-            let combined = format!("{}\n{}", r.stdout, r.stderr);
-            let diags = if r.ok {
-                Vec::new()
-            } else {
-                parse_tsc_diagnostics(&combined)
-            };
-            let err_count = diags.len();
-            steps.push(VerifyStepResult {
-                step: "tsc".to_string(),
-                ok: r.ok,
-                exit_code: r.exit_code,
-                ms: r.ms,
-                files_checked: None,
-                error_count: Some(err_count),
-                diagnostics: (!r.ok).then(|| diags.into_iter().take(25).collect()),
-                suites: None,
-                summary: None,
-                detail: None,
-            });
+            steps.push(
+                VerifyStepResult {
+                    step: "tsc".to_string(),
+                    ok: r.ok,
+                    exit_code: r.exit_code,
+                    ms: r.ms,
+                    error_count: r.ok.then_some(0),
+                    ..Default::default()
+                }
+                .with_failure(&r, parse_tsc(&r.combined())),
+            );
         }
 
         // Targeted Vitest inferred from the single cached import graph
@@ -1017,7 +1207,7 @@ pub fn run_verify_pipeline(workspace: &Workspace, opts: &VerifyOptions) -> Verif
             .filter(|t| !t.is_empty())
             .collect();
 
-        if test_suites.is_empty() && opts.auto_tests && !code_files.is_empty() {
+        if test_suites.is_empty() && opts.auto_tests && !opts.all_tests && !code_files.is_empty() {
             let mut inferred = BTreeSet::new();
             for f in &code_files {
                 if is_test_rel(f) {
@@ -1032,8 +1222,15 @@ pub fn run_verify_pipeline(workspace: &Workspace, opts: &VerifyOptions) -> Verif
             test_suites = inferred.into_iter().take(12).collect();
         }
 
-        if !test_suites.is_empty()
+        if (!test_suites.is_empty() || opts.all_tests)
             && !degraded_for_ram
+            && !stop_here(opts, &steps)
+            && resolve_repo_bin(repo, "vitest/vitest.mjs").is_none()
+        {
+            steps.extend(run_plain_js_tests(repo, &node_bin, &test_suites));
+        } else if (!test_suites.is_empty() || opts.all_tests)
+            && !degraded_for_ram
+            && !stop_here(opts, &steps)
             && let Some(vitest) = resolve_repo_bin(repo, "vitest/vitest.mjs")
         {
             let mut args = vec![vitest.to_string_lossy().to_string(), "run".to_string()];
@@ -1053,18 +1250,23 @@ pub fn run_verify_pipeline(workspace: &Workspace, opts: &VerifyOptions) -> Verif
                 .rev()
                 .map(ToString::to_string)
                 .collect();
-            steps.push(VerifyStepResult {
-                step: "vitest".to_string(),
-                ok: r.ok,
-                exit_code: r.exit_code,
-                ms: r.ms,
-                files_checked: None,
-                error_count: None,
-                diagnostics: None,
-                suites: Some(test_suites),
-                summary: Some(tail_lines),
-                detail: None,
-            });
+            steps.push(
+                VerifyStepResult {
+                    step: "vitest".to_string(),
+                    ok: r.ok,
+                    exit_code: r.exit_code,
+                    ms: r.ms,
+                    suites: (!test_suites.is_empty()).then_some(test_suites),
+                    tests: strip_ansi(raw)
+                        .lines()
+                        .rev()
+                        .find(|l| l.trim_start().starts_with("Tests "))
+                        .map(count_words),
+                    summary: Some(tail_lines),
+                    ..Default::default()
+                }
+                .with_failure(&r, parse_vitest(&r.combined())),
+            );
         }
 
         if opts.readiness
@@ -1080,18 +1282,17 @@ pub fn run_verify_pipeline(workspace: &Workspace, opts: &VerifyOptions) -> Verif
                 .filter(|l| l.contains("[PASS]") || l.contains("[FAIL]"))
                 .map(|l| l.trim().to_string())
                 .collect();
-            steps.push(VerifyStepResult {
-                step: "readiness".to_string(),
-                ok: r.ok,
-                exit_code: r.exit_code,
-                ms: r.ms,
-                files_checked: None,
-                error_count: None,
-                diagnostics: None,
-                suites: None,
-                summary: Some(badges),
-                detail: (!r.ok).then(|| r.stderr.chars().take(800).collect()),
-            });
+            steps.push(
+                VerifyStepResult {
+                    step: "readiness".to_string(),
+                    ok: r.ok,
+                    exit_code: r.exit_code,
+                    ms: r.ms,
+                    summary: Some(badges),
+                    ..Default::default()
+                }
+                .with_failure(&r, Vec::new()),
+            );
         }
     }
 

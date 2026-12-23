@@ -25,7 +25,8 @@ import { fileURLToPath } from "node:url";
 
 const INTEGRATIONS_DIR = dirname(fileURLToPath(import.meta.url));
 export const CONTROL_ROOT = resolve(INTEGRATIONS_DIR, "..");
-export const EXOSKELETON_BIN = resolve(
+/** `TOTALCONTROLLER_BIN` tries another build with the same tests. */
+export const EXOSKELETON_BIN = process.env.TOTALCONTROLLER_BIN || resolve(
   CONTROL_ROOT,
   "bin",
   process.platform === "win32" ? "totalcontrollerai.exe" : "totalcontrollerai"
@@ -36,11 +37,12 @@ export const EXOSKELETON_BIN = resolve(
  * Executes System-2 deterministic tools in ~1-15 ms without respawning processes per turn.
  */
 export class ExoskeletonMcpClient {
-  constructor(binPath = EXOSKELETON_BIN) {
+  constructor(binPath = EXOSKELETON_BIN, env = {}) {
     if (!existsSync(binPath)) {
       throw new Error(`Native exoskeleton binary not found at ${binPath}`);
     }
     this.binPath = binPath;
+    this.env = env;
     this.proc = null;
     this.nextId = 1;
     this.pending = new Map();
@@ -52,6 +54,7 @@ export class ExoskeletonMcpClient {
     this.proc = spawn(this.binPath, ["mcp"], {
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
+      env: { ...process.env, ...this.env },
     });
 
     this.rl = createInterface({ input: this.proc.stdout });
@@ -92,13 +95,27 @@ export class ExoskeletonMcpClient {
   }
 
   request(method, params = {}) {
+    return this.start(method, params).reply;
+  }
+
+  /** Like `request`, but the call can be stopped: `{ reply, cancel }`. */
+  start(method, params = {}) {
     if (!this.proc) throw new Error("Client not connected; call connect() first.");
     const id = this.nextId++;
     const payload = JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n";
-    return new Promise((res, rej) => {
+    const reply = new Promise((res, rej) => {
       this.pending.set(id, { resolve: res, reject: rej });
       this.proc.stdin.write(payload);
     });
+    const cancel = (reason = "cancelled by the client") => {
+      const waiting = this.pending.get(id);
+      if (!waiting) return;
+      // The engine never answers a cancelled request.
+      this.pending.delete(id);
+      this.notify("notifications/cancelled", { requestId: id, reason });
+      waiting.reject(new Error(reason));
+    };
+    return { reply, cancel };
   }
 
   notify(method, params = {}) {
@@ -119,10 +136,13 @@ export class ExoskeletonMcpClient {
 
   async callTool(name, args = {}) {
     const res = await this.request("tools/call", { name, arguments: args });
-    const rawText = res?.content?.[0]?.text ?? "{}";
+    // Metadata first; source code comes in a text block of its own.
+    const texts = (res?.content ?? []).filter((c) => c.type === "text").map((c) => c.text);
+    const rawText = texts.length ? texts.join("\n") : "{}";
     let parsed;
     try {
-      parsed = JSON.parse(rawText);
+      parsed = JSON.parse(texts[0] ?? "{}");
+      if (texts.length > 1) parsed.text = texts.slice(1).join("\n");
     } catch {
       parsed = { rawText };
     }
@@ -179,7 +199,7 @@ export async function buildEvolutionarySolvePlan({
   const client = new ExoskeletonMcpClient();
   await client.connect();
   try {
-    const orient = await client.callTool("tca_orient", { ws: workspace });
+    const orient = await client.callTool("tca_orient", { ws: workspace, detail: "full" });
     const blueprint = await client.callTool("tca_solve", {
       ws: workspace,
       mode: "blueprint",
@@ -238,7 +258,7 @@ export async function runEvolutionarySolveLoop({
   const client = new ExoskeletonMcpClient();
   await client.connect();
   try {
-    const orient = await client.callTool("tca_orient", { ws: workspace });
+    const orient = await client.callTool("tca_orient", { ws: workspace, detail: "full" });
     const blueprint = await client.callTool("tca_solve", {
       ws: workspace,
       mode: "blueprint",

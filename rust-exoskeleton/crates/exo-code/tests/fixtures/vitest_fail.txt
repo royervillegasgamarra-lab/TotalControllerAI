@@ -1,0 +1,108 @@
+
+ RUN  v5.0.2 C:/repo
+
+ ❯ src/b.test.ts (0 test)
+stdout | src/a.test.ts > suite one > object
+noise
+
+ ❯ src/a.test.ts (6 tests | 5 failed) 10ms
+   ❯ suite one (6)
+     × adds > things 5ms
+     × throws 1ms
+     × object 2ms
+     × same 1 1ms
+     × same 2 0ms
+
+ Test Files  2 failed (2)
+      Tests  5 failed | 1 passed (6)
+   Start at  14:32:59
+   Duration  623ms (worker 36%, transform 31%, import 27%, tests 6%)
+
+
+⎯⎯⎯⎯⎯⎯ Failed Suites 1 ⎯⎯⎯⎯⎯⎯⎯
+
+ FAIL  src/b.test.ts [ src/b.test.ts ]
+Error: Cannot find module './missing' imported from C:/repo/src/b.test.ts
+ ❯ src/b.test.ts:1:1
+      1| import "./missing";
+       | ^
+      2| import {it} from "vitest"; it("x",()=>{});
+      3|
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/6]⎯
+
+
+⎯⎯⎯⎯⎯⎯⎯ Failed Tests 5 ⎯⎯⎯⎯⎯⎯⎯
+
+ FAIL  src/a.test.ts > suite one > adds > things
+AssertionError: expected 2 to be 3 // Object.is equality
+
+- Expected
++ Received
+
+- 3
++ 2
+
+ ❯ src/a.test.ts:4:49
+      2| import { boom, sum } from "./sum";
+      3| describe("suite one", () => {
+      4|   it("adds > things", () => { expect(sum(1, 1)).toBe(3); });
+       |                                                 ^
+      5|   it("throws", () => { boom(); });
+      6|   it("object", () => { console.log("noise"); expect({ a: 1, b: 2 }).to…
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[2/6]⎯
+
+ FAIL  src/a.test.ts > suite one > throws
+TypeError: NEEDLE_THROW
+ ❯ boom src/sum.ts:2:39
+      1| export const sum = (a: number, b: number) => a + b;
+      2| export function boom(): never { throw new TypeError("NEEDLE_THROW"); }
+       |                                       ^
+      3|
+ ❯ src/a.test.ts:5:24
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[3/6]⎯
+
+ FAIL  src/a.test.ts > suite one > object
+AssertionError: expected { a: 1, b: 2 } to deeply equal { a: 1, b: 3 }
+
+- Expected
++ Received
+
+  {
+    "a": 1,
+-   "b": 3,
++   "b": 2,
+  }
+
+ ❯ src/a.test.ts:6:69
+      4|   it("adds > things", () => { expect(sum(1, 1)).toBe(3); });
+      5|   it("throws", () => { boom(); });
+      6|   it("object", () => { console.log("noise"); expect({ a: 1, b: 2 }).to…
+       |                                                                     ^
+      7|   it.each([1, 2])("same %i", () => { expect(1).toBe(2); });
+      8|   it("ok", () => {});
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[4/6]⎯
+
+ FAIL  src/a.test.ts > suite one > same 1
+ FAIL  src/a.test.ts > suite one > same 2
+AssertionError: expected 1 to be 2 // Object.is equality
+
+- Expected
++ Received
+
+- 2
++ 1
+
+ ❯ src/a.test.ts:7:48
+      5|   it("throws", () => { boom(); });
+      6|   it("object", () => { console.log("noise"); expect({ a: 1, b: 2 }).to…
+      7|   it.each([1, 2])("same %i", () => { expect(1).toBe(2); });
+       |                                                ^
+      8|   it("ok", () => {});
+      9| });
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[5/6]⎯
+

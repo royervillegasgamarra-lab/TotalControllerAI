@@ -6,6 +6,7 @@
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -16,6 +17,9 @@ use exo_core::checkpoint::{create_checkpoint, restore_checkpoint};
 use exo_core::config::{ControlPaths, find_tool_binary, normalize_rel_path};
 use exo_core::git_info::{find_git_root, run_git};
 use exo_core::privacy::{is_sensitive_path, redact_secrets};
+use exo_core::proc::{clean_env, shell_invocation, terminate_process_tree};
+use exo_core::results::{json_len, store_result};
+use exo_core::task;
 use exo_core::workspaces::Workspace;
 use exo_core::{ExoError, Result};
 use exo_system::HeavyTaskLock;
@@ -29,6 +33,8 @@ use oxc_span::{GetSpan, SourceType, Span};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::condense::{classify, condense, diagnose, fit};
+use crate::diagnostics::Diagnostic;
 use crate::graph::{build_import_graph_cached, collect_transitive_tests, is_test_rel};
 use crate::parser::{
     is_supported_js_ts, is_supported_python, is_supported_rust, validate_rust_syntax,
@@ -36,28 +42,6 @@ use crate::parser::{
 
 pub const DEFAULT_ORACLE_TIMEOUT_MS: u64 = 5_000;
 pub const DEFAULT_FALSIFY_SEED: u64 = 0x5EED_2026_EC05_0005;
-
-const ZERO_COST_ENV: &[(&str, &str)] = &[
-    ("AI_GENERATION_ENABLED", "false"),
-    ("AI_KILL_SWITCH", "true"),
-    ("SCIENTIFIC_SOURCES_ENABLED", "false"),
-    ("PDF_WORKER_ENABLED", "false"),
-    ("COREPACK_ENABLE_NETWORK", "0"),
-    ("npm_config_offline", "true"),
-    ("PYTHONDONTWRITEBYTECODE", "1"),
-    ("NO_COLOR", "1"),
-];
-
-const STRIPPED_SECRET_ENV_KEYS: &[&str] = &[
-    "OPENAI_API_KEY",
-    "ANTHROPIC_API_KEY",
-    "GEMINI_API_KEY",
-    "GOOGLE_API_KEY",
-    "SUPABASE_SERVICE_ROLE_KEY",
-    "DATABASE_URL",
-    "AWS_SECRET_ACCESS_KEY",
-    "GITHUB_TOKEN",
-];
 
 const IMPURE_IMPORT_PATTERNS: &[&str] = &[
     "fs",
@@ -233,32 +217,6 @@ pub struct TimedCmdOutput {
     pub stderr: String,
 }
 
-/// Terminates a timed-out child process AND its entire descendant process tree
-/// so shells (`powershell.exe`, `cmd.exe`, `sh`) never leave orphan `cargo`/`node`/`python` RAM leaks.
-fn terminate_process_tree(child: &mut std::process::Child) {
-    let pid = child.id();
-    #[cfg(windows)]
-    {
-        let _ = Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = Command::new("pkill")
-            .args(["-KILL", "-P", &pid.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
 /// Executes a child command with `ZERO_COST_ENV`, stripped secret env vars, file-backed stdio
 /// (immune to 64 KB pipe buffer deadlocks), and a hard process-tree kill watchdog after `timeout_ms`.
 pub fn run_cmd_with_timeout(
@@ -268,6 +226,16 @@ pub fn run_cmd_with_timeout(
     timeout_ms: u64,
 ) -> TimedCmdOutput {
     let started = Instant::now();
+    if task::is_cancelled() {
+        return TimedCmdOutput {
+            ok: false,
+            timed_out: false,
+            exit_code: -1,
+            ms: 0,
+            stdout: String::new(),
+            stderr: "Cancelled before it started".to_string(),
+        };
+    }
     let seq = SANDBOX_SEQ.fetch_add(1, Ordering::Relaxed);
     let out_path =
         std::env::temp_dir().join(format!("exo-cmd-out-{}-{seq}.log", std::process::id()));
@@ -303,20 +271,7 @@ pub fn run_cmd_with_timeout(
         .stdout(Stdio::from(out_file))
         .stderr(Stdio::from(err_file));
 
-    for (k, v) in ZERO_COST_ENV {
-        cmd.env(k, v);
-    }
-    for secret_key in STRIPPED_SECRET_ENV_KEYS {
-        cmd.env_remove(secret_key);
-    }
-    if let Ok(user_profile) = std::env::var("USERPROFILE") {
-        let cargo_bin = Path::new(&user_profile).join(".cargo").join("bin");
-        if cargo_bin.is_dir()
-            && let Ok(existing_path) = std::env::var("PATH")
-        {
-            cmd.env("PATH", format!("{};{}", cargo_bin.display(), existing_path));
-        }
-    }
+    clean_env(&mut cmd);
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -338,6 +293,8 @@ pub fn run_cmd_with_timeout(
     let mut timed_out = false;
     let mut exit_code = -1;
     let mut ok = false;
+    let mut cancelled = false;
+    let mut live = task::has_listener().then(|| LiveOutput::open(&out_path, &err_path));
 
     loop {
         match child.try_wait() {
@@ -347,10 +304,14 @@ pub fn run_cmd_with_timeout(
                 break;
             }
             Ok(None) => {
-                if started.elapsed().as_millis() as u64 >= cap_ms {
-                    timed_out = true;
+                cancelled = task::is_cancelled();
+                if cancelled || started.elapsed().as_millis() as u64 >= cap_ms {
+                    timed_out = !cancelled;
                     terminate_process_tree(&mut child);
                     break;
+                }
+                if let Some(live) = &mut live {
+                    live.poll();
                 }
                 thread::sleep(Duration::from_millis(20));
             }
@@ -376,7 +337,46 @@ pub fn run_cmd_with_timeout(
         exit_code,
         ms: started.elapsed().as_millis() as u64,
         stdout: redact_secrets(&raw_out).trim().to_string(),
-        stderr: redact_secrets(&raw_err).trim().to_string(),
+        stderr: if cancelled {
+            format!("Cancelled: {}", redact_secrets(&raw_err).trim())
+        } else {
+            redact_secrets(&raw_err).trim().to_string()
+        },
+    }
+}
+
+/// Reads what a running command has written so far, to report compile and test progress.
+struct LiveOutput {
+    files: Vec<fs::File>,
+    watcher: task::CargoWatcher,
+    last: Instant,
+}
+
+impl LiveOutput {
+    fn open(out: &Path, err: &Path) -> Self {
+        Self {
+            files: [err, out]
+                .iter()
+                .filter_map(|p| fs::File::open(p).ok())
+                .collect(),
+            watcher: task::CargoWatcher::default(),
+            last: Instant::now(),
+        }
+    }
+
+    fn poll(&mut self) {
+        if self.last.elapsed() < Duration::from_millis(120) {
+            return;
+        }
+        self.last = Instant::now();
+        for file in &mut self.files {
+            let mut fresh = Vec::new();
+            if file.read_to_end(&mut fresh).is_ok()
+                && let Some(event) = self.watcher.feed(&String::from_utf8_lossy(&fresh))
+            {
+                task::report(event.phase, event.label, event.progress);
+            }
+        }
     }
 }
 
@@ -2755,14 +2755,35 @@ pub struct CommandExecReport {
     pub elapsed_ms: u64,
     pub cwd: String,
     pub shell: String,
+    /// The middle of `stdout` or `stderr` was dropped; both ends are always kept.
+    pub output_truncated: bool,
+    /// What was removed because it only reported success.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub condensed: Option<String>,
+    /// Where to read the full output (`domain: "result"`), present when any of it is missing here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_count: Option<usize>,
+    /// Located failures of a known command whose output had to be cut.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub diagnostics: Vec<Diagnostic>,
+    /// JSON bytes of output left out of this report.
+    #[serde(skip)]
+    pub omitted_bytes: usize,
     pub stdout: String,
     pub stderr: String,
 }
+
+/// Room for the output of a command, as JSON, inside the default reply budget.
+const EXEC_TEXT_BYTES: usize = 4_600;
+const EXEC_DIAGNOSTIC_BYTES: usize = 2_400;
 
 /// Universal governed local command execution (`powershell` or `cmd`) inside ANY workspace or path
 /// on the machine, protected by `PolicyTier`, hard `child.kill()` timeout (`<= 60s`), `ZERO_COST_ENV`,
 /// stripped secret env vars, and automatic secret redaction on `stdout`/`stderr`.
 pub fn run_governed_command(
+    paths: &ControlPaths,
     workspace: &Workspace,
     command_str: &str,
     shell: Option<&str>,
@@ -2791,63 +2812,83 @@ pub fn run_governed_command(
     } else {
         timeout_ms.clamp(1_000, 60_000)
     };
-    #[cfg(windows)]
-    let (program, args, shell_name) = {
-        let use_cmd = shell
-            .map(str::trim)
-            .is_some_and(|s| s.eq_ignore_ascii_case("cmd"));
-        if use_cmd {
-            (
-                PathBuf::from("cmd.exe"),
-                vec!["/C".to_string(), cmd_clean.to_string()],
-                "cmd".to_string(),
-            )
-        } else {
-            (
-                PathBuf::from("powershell.exe"),
-                vec![
-                    "-NoProfile".to_string(),
-                    "-NonInteractive".to_string(),
-                    "-Command".to_string(),
-                    cmd_clean.to_string(),
-                ],
-                "powershell".to_string(),
-            )
-        }
-    };
-
-    #[cfg(not(windows))]
-    let (program, args, shell_name) = {
-        let use_bash = shell
-            .map(str::trim)
-            .is_some_and(|s| s.eq_ignore_ascii_case("bash"));
-        if use_bash {
-            (
-                PathBuf::from("bash"),
-                vec!["-lc".to_string(), cmd_clean.to_string()],
-                "bash".to_string(),
-            )
-        } else {
-            (
-                PathBuf::from("sh"),
-                vec!["-c".to_string(), cmd_clean.to_string()],
-                "sh".to_string(),
-            )
-        }
-    };
-
+    let (program, args, shell_name) = shell_invocation(cmd_clean, shell);
     let out = run_cmd_with_timeout(&program, &args, cwd, cap_ms);
-    let stdout_trunc: String = out.stdout.chars().take(6_000).collect();
-    let stderr_trunc: String = out.stderr.chars().take(3_000).collect();
-
-    Ok(CommandExecReport {
+    let mut report = CommandExecReport {
         ok: out.ok,
         timed_out: out.timed_out,
         exit_code: out.exit_code,
         elapsed_ms: out.ms,
         cwd: cwd.to_string_lossy().to_string(),
         shell: shell_name,
-        stdout: stdout_trunc,
-        stderr: stderr_trunc,
-    })
+        output_truncated: false,
+        condensed: None,
+        result_id: None,
+        error_count: None,
+        diagnostics: Vec::new(),
+        omitted_bytes: 0,
+        stdout: out.stdout,
+        stderr: out.stderr,
+    };
+    shorten_output(paths, cmd_clean, &mut report);
+    Ok(report)
+}
+
+/// Leaves out what the model does not need, but only once the full text is stored.
+fn shorten_output(paths: &ControlPaths, command: &str, report: &mut CommandExecReport) {
+    let size = |r: &CommandExecReport| json_len(&r.stdout) + json_len(&r.stderr);
+    let full_size = size(report);
+    let kind = classify(command);
+    let failures = match kind {
+        Some(kind) if !report.ok => diagnose(kind, &report.stdout, &report.stderr),
+        _ => Vec::new(),
+    };
+    // A failure no parser understood is never filtered.
+    let condensed = kind
+        .filter(|_| report.ok || !failures.is_empty())
+        .and_then(|kind| condense(kind, &report.stdout, &report.stderr))
+        // Output that fits is only touched for a real gain.
+        .filter(|c| {
+            full_size > EXEC_TEXT_BYTES
+                || (json_len(&c.stdout) + json_len(&c.stderr)) * 5 <= full_size * 4
+        });
+    if condensed.is_none() && full_size <= EXEC_TEXT_BYTES {
+        return;
+    }
+
+    let full = match (report.stdout.is_empty(), report.stderr.is_empty()) {
+        (_, true) => report.stdout.clone(),
+        (true, false) => report.stderr.clone(),
+        _ => format!("{}\n[stderr]\n{}", report.stdout, report.stderr),
+    };
+    report.result_id = store_result(paths, &full).ok();
+    if let Some(short) = condensed.filter(|_| report.result_id.is_some()) {
+        report.stdout = short.stdout;
+        report.stderr = short.stderr;
+        report.condensed = Some(short.note);
+    }
+
+    if size(report) > EXEC_TEXT_BYTES {
+        let mut room = EXEC_TEXT_BYTES;
+        if !failures.is_empty() {
+            report.error_count = Some(failures.len());
+            let mut used = 0;
+            for failure in failures {
+                used += serde_json::to_string(&failure).map_or(0, |raw| raw.len() + 1);
+                if used > EXEC_DIAGNOSTIC_BYTES {
+                    break;
+                }
+                room = EXEC_TEXT_BYTES - used;
+                report.diagnostics.push(failure);
+            }
+        }
+        let (out_len, err_len) = (json_len(&report.stdout), json_len(&report.stderr));
+        let err_room = err_len.min((room / 3).max(room.saturating_sub(out_len)));
+        let (stdout, out_cut) = fit(&report.stdout, room - err_room);
+        let (stderr, err_cut) = fit(&report.stderr, err_room);
+        report.output_truncated = out_cut || err_cut;
+        report.stdout = stdout;
+        report.stderr = stderr;
+    }
+    report.omitted_bytes = full_size.saturating_sub(size(report));
 }

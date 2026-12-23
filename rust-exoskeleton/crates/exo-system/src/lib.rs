@@ -2,6 +2,10 @@
 //! OS-wide kernel exclusive file-handle lock (`share_mode(0)` on Windows, `flock` on Unix),
 //! and RAM Admission Governor.
 
+pub mod files;
+pub mod jobs;
+pub mod web;
+
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -36,6 +40,8 @@ pub struct ProcessMetric {
     pub name: String,
     pub pid: u32,
     pub ram_mb: f64,
+    /// Seconds since 1970. With the number it names one process for ever: numbers are reused.
+    pub started_at: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -150,6 +156,7 @@ impl HeavyTaskLock {
                             lock_path.display()
                         )));
                     }
+                    exo_core::task::check()?;
                     thread::sleep(Duration::from_millis(40));
                 }
             }
@@ -261,6 +268,7 @@ pub fn get_system_health_with_mode(include_top_processes: bool) -> SystemHealth 
                 name: p.name().to_string_lossy().to_string(),
                 pid: pid.as_u32(),
                 ram_mb: round1(p.memory() as f64 / (1024.0 * 1024.0)),
+                started_at: p.start_time(),
             })
             .collect()
     } else {
@@ -324,6 +332,7 @@ pub fn find_processes(pattern: &str, limit: usize) -> Vec<ProcessMetric> {
                     name,
                     pid: pid.as_u32(),
                     ram_mb: round1(p.memory() as f64 / (1024.0 * 1024.0)),
+                    started_at: p.start_time(),
                 })
             } else {
                 None
@@ -334,6 +343,38 @@ pub fn find_processes(pattern: &str, limit: usize) -> Vec<ProcessMetric> {
     matches.sort_by(|a, b| b.ram_mb.total_cmp(&a.ram_mb));
     matches.truncate(limit.clamp(1, 50));
     matches
+}
+
+/// Name of a running process, if it is still the one that started then.
+pub fn process_name(pid: u32, started_at: u64) -> Result<String> {
+    let mut sys = System::new();
+    let pid = sysinfo::Pid::from_u32(pid);
+    sys.refresh_processes(ProcessesToUpdate::Some(&[pid]), true);
+    sys.process(pid)
+        .filter(|p| p.start_time() == started_at)
+        .map(|p| p.name().to_string_lossy().into_owned())
+        .ok_or_else(|| {
+            ExoError::NotFound(format!(
+                "process {pid} with startedAt {started_at} is not running; domain 'processes' gives both numbers"
+            ))
+        })
+}
+
+pub fn stop_process(pid: u32, started_at: u64) -> Result<String> {
+    if pid == std::process::id() {
+        return Err(ExoError::InvalidInput("that is this server".to_string()));
+    }
+    let name = process_name(pid, started_at)?;
+    let mut sys = System::new();
+    let pid = sysinfo::Pid::from_u32(pid);
+    sys.refresh_processes(ProcessesToUpdate::Some(&[pid]), true);
+    let same = sys.process(pid).filter(|p| p.start_time() == started_at);
+    if !same.is_some_and(|p| p.kill()) {
+        return Err(ExoError::InvalidInput(format!(
+            "'{name}' could not be stopped; it may belong to the system or to another user"
+        )));
+    }
+    Ok(name)
 }
 
 pub fn parse_netstat_listening(raw: &str, pid_names: &HashMap<u32, String>) -> Vec<ListeningPort> {

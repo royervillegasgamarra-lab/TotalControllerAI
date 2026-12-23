@@ -20,7 +20,7 @@ use uiautomation::patterns::{
     UIValuePattern,
 };
 #[cfg(windows)]
-use uiautomation::types::{Handle, TreeScope};
+use uiautomation::types::{ControlType, Handle, Point, TreeScope, UIProperty};
 #[cfg(windows)]
 use uiautomation::{UIAutomation, UIElement};
 
@@ -155,6 +155,44 @@ pub fn load_uia_snapshot_from_file(
     }
 }
 
+/// Gives a control the reference it already had, so one that the model remembers never comes to mean
+/// another control. New ones get numbers not used before in the same window.
+#[cfg(windows)]
+pub(crate) struct RefNames {
+    known: HashMap<Vec<i32>, String>,
+    next: usize,
+}
+
+#[cfg(windows)]
+impl RefNames {
+    pub(crate) fn for_window(hwnd: isize) -> Self {
+        let before = active_uia_targets_map();
+        let same_window = before.values().filter(|t| t.hwnd == hwnd);
+        let next = same_window.clone().map(|t| t.number()).max().unwrap_or(0) + 1;
+        Self {
+            known: same_window
+                .filter(|t| !t.runtime_id.is_empty())
+                .map(|t| (t.runtime_id.clone(), t.ref_id.clone()))
+                .collect(),
+            next,
+        }
+    }
+
+    pub(crate) fn name(&mut self, runtime_id: &[i32]) -> String {
+        self.known.remove(runtime_id).unwrap_or_else(|| {
+            self.next += 1;
+            format!("e{}", self.next - 1)
+        })
+    }
+}
+
+#[cfg(windows)]
+impl CachedUiaTarget {
+    fn number(&self) -> usize {
+        self.ref_id.trim_start_matches('e').parse().unwrap_or(0)
+    }
+}
+
 pub(crate) fn store_uia_snapshot(window_hwnd: isize, cache_map: HashMap<String, CachedUiaTarget>) {
     let now_ms = current_unix_ms();
     save_uia_snapshot_to_file(
@@ -206,6 +244,146 @@ pub fn latest_cached_uia_targets_for_hwnd(hwnd: Option<isize>) -> Vec<CachedUiaT
     list
 }
 
+/// What identifies a control: both when it was observed and when it is about to be used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiaIdentity {
+    pub runtime_id: Vec<i32>,
+    pub control_type: String,
+    pub automation_id: Option<String>,
+    pub name: String,
+}
+
+/// Finds the one live control that is the observed one, or refuses.
+///
+/// The runtime id decides when there is one: a look-alike (the next row's "Delete") never replaces
+/// a control that is gone. Type, automation id and label must still agree, because lists recycle
+/// controls and a "Play" button may have become "Pause".
+pub fn resolve_uia_target(
+    target: &CachedUiaTarget,
+    live: &[UiaIdentity],
+) -> std::result::Result<usize, String> {
+    let label = format!("Element #{} ('{}')", target.ref_id, target.name);
+    let has_id = !target.runtime_id.is_empty();
+    let same = |c: &UiaIdentity| {
+        // Editable controls may expose their content as the name.
+        let content_as_name = has_id
+            && matches!(
+                target.control_type.as_str(),
+                "Edit" | "Document" | "ComboBox"
+            );
+        c.control_type == target.control_type
+            && c.automation_id == target.automation_id
+            && (c.name == target.name || content_as_name)
+    };
+    let pool: Vec<usize> = (0..live.len())
+        .filter(|&i| !has_id || live[i].runtime_id == target.runtime_id)
+        .collect();
+    let matches: Vec<usize> = pool.iter().copied().filter(|&i| same(&live[i])).collect();
+    match (matches.as_slice(), pool.as_slice()) {
+        ([only], _) => Ok(*only),
+        ([], [now, ..]) if has_id => Err(format!(
+            "{label} is now '{}'; re-run tca_screen_observe",
+            live[*now].name
+        )),
+        ([], _) => Err(format!("{label} disappeared; re-run tca_screen_observe")),
+        (many, _) => Err(format!(
+            "{label} is ambiguous: {} identical controls and no id to tell them apart. Nothing was done.",
+            many.len()
+        )),
+    }
+}
+
+impl UiaElementNode {
+    /// One line: reference, type, name, value, what can be done and where its centre is.
+    pub fn line(&self) -> String {
+        let mut line = format!("#{} {} \"{}\"", self.ref_id, self.control_type, self.name);
+        if let Some(value) = self.value_preview.as_ref().filter(|v| **v != self.name) {
+            line.push_str(&format!(" = \"{value}\""));
+        }
+        if !self.patterns.is_empty() {
+            line.push_str(&format!(" [{}]", self.patterns.join(",")));
+        }
+        if !self.enabled {
+            line.push_str(" disabled");
+        }
+        line.push_str(&format!(" @{},{}", self.x, self.y));
+        line
+    }
+}
+
+/// What is different in a window after an action.
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UiaChanges {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub appeared: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub changed: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub gone: Vec<String>,
+}
+
+pub fn compare_uia(before: &UiaObserveReport, after: &UiaObserveReport) -> UiaChanges {
+    const MOST: usize = 25;
+    let old: HashMap<&str, &UiaElementNode> = before
+        .elements
+        .iter()
+        .map(|e| (e.ref_id.as_str(), e))
+        .collect();
+    let now: Vec<&str> = after.elements.iter().map(|e| e.ref_id.as_str()).collect();
+    let mut changes = UiaChanges::default();
+    for element in &after.elements {
+        match old.get(element.ref_id.as_str()) {
+            None => changes.appeared.push(element.line()),
+            Some(was)
+                if was.name != element.name
+                    || was.value_preview != element.value_preview
+                    || was.enabled != element.enabled =>
+            {
+                changes.changed.push(element.line());
+            }
+            _ => {}
+        }
+    }
+    // The list may have been cut short, and then absence says nothing.
+    if !after.truncated {
+        changes.gone = before
+            .elements
+            .iter()
+            .filter(|e| !now.contains(&e.ref_id.as_str()))
+            .map(|e| format!("#{} \"{}\"", e.ref_id, e.name))
+            .collect();
+    }
+    for list in [
+        &mut changes.appeared,
+        &mut changes.changed,
+        &mut changes.gone,
+    ] {
+        let more = list.len().saturating_sub(MOST);
+        if more > 0 {
+            list.truncate(MOST);
+            list.push(format!("and {more} more"));
+        }
+    }
+    changes
+}
+
+/// Name of whatever is at a point of the screen.
+#[cfg(windows)]
+pub fn label_at(x: i32, y: i32) -> Option<String> {
+    let automation = UIAutomation::new().ok()?;
+    automation
+        .element_from_point(Point::new(x, y))
+        .ok()?
+        .get_name()
+        .ok()
+}
+
+#[cfg(not(windows))]
+pub fn label_at(_x: i32, _y: i32) -> Option<String> {
+    None
+}
+
 #[cfg(windows)]
 fn is_interactive_control_type(ct: &str) -> bool {
     matches!(
@@ -226,34 +404,155 @@ fn is_interactive_control_type(ct: &str) -> bool {
     )
 }
 
+/// Everything that is read of each control. Asked for once for the whole window, instead of a
+/// question to the other program for each value.
 #[cfg(windows)]
-fn detect_patterns_and_value(el: &UIElement) -> (Vec<String>, Option<String>) {
-    let mut patterns = Vec::new();
-    let mut value_preview = None;
+const CACHED: &[UIProperty] = &[
+    UIProperty::RuntimeId,
+    UIProperty::Name,
+    UIProperty::ControlType,
+    UIProperty::AutomationId,
+    UIProperty::IsOffscreen,
+    UIProperty::IsEnabled,
+    UIProperty::IsPassword,
+    UIProperty::BoundingRectangle,
+    UIProperty::ValueValue,
+    UIProperty::IsInvokePatternAvailable,
+    UIProperty::IsValuePatternAvailable,
+    UIProperty::IsTogglePatternAvailable,
+    UIProperty::IsSelectionItemPatternAvailable,
+    UIProperty::IsExpandCollapsePatternAvailable,
+];
 
-    if el.get_pattern::<UIInvokePattern>().is_ok() {
-        patterns.push("invoke".to_string());
+#[cfg(windows)]
+fn cached_flag(el: &UIElement, property: UIProperty) -> bool {
+    el.get_cached_property_value(property)
+        .ok()
+        .and_then(|v| v.try_into().ok())
+        .unwrap_or(false)
+}
+
+#[cfg(windows)]
+fn cached_patterns_and_value(el: &UIElement) -> (Vec<String>, Option<String>) {
+    let patterns = [
+        ("invoke", UIProperty::IsInvokePatternAvailable),
+        ("value", UIProperty::IsValuePatternAvailable),
+        ("toggle", UIProperty::IsTogglePatternAvailable),
+        ("select", UIProperty::IsSelectionItemPatternAvailable),
+        (
+            "expand-collapse",
+            UIProperty::IsExpandCollapsePatternAvailable,
+        ),
+    ]
+    .into_iter()
+    .filter(|(_, property)| cached_flag(el, *property))
+    .map(|(name, _)| name.to_string())
+    .collect::<Vec<_>>();
+    let value = patterns
+        .iter()
+        .any(|p| p == "value")
+        .then(|| {
+            el.get_cached_property_value(UIProperty::ValueValue)
+                .ok()?
+                .get_string()
+                .ok()
+        })
+        .flatten()
+        .filter(|v| !v.trim().is_empty() && !el.is_cached_password().unwrap_or(false))
+        .map(|v| redact_secrets(v.trim()).chars().take(60).collect());
+    (patterns, value)
+}
+
+#[cfg(windows)]
+fn identity(
+    runtime_id: Vec<i32>,
+    control_type: Option<ControlType>,
+    automation_id: Option<String>,
+    name: Option<String>,
+) -> UiaIdentity {
+    let control_type = control_type.map_or_else(|| "Unknown".to_string(), |ct| format!("{ct:?}"));
+    let automation_id = automation_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let raw_name = name.unwrap_or_default();
+    let name = if raw_name.trim().is_empty() {
+        automation_id
+            .clone()
+            .unwrap_or_else(|| format!("<unnamed:{control_type}>"))
+    } else {
+        redact_secrets(raw_name.trim()).chars().take(100).collect()
+    };
+    UiaIdentity {
+        runtime_id,
+        control_type,
+        automation_id,
+        name,
     }
-    if let Ok(vp) = el.get_pattern::<UIValuePattern>() {
-        patterns.push("value".to_string());
-        if let Ok(v) = vp.get_value() {
-            let trimmed = v.trim();
-            if !trimmed.is_empty() {
-                let clean: String = redact_secrets(trimmed).chars().take(60).collect();
-                value_preview = Some(clean);
-            }
-        }
+}
+
+#[cfg(windows)]
+fn read_identity(el: &UIElement) -> UiaIdentity {
+    identity(
+        el.get_runtime_id().unwrap_or_default(),
+        el.get_control_type().ok(),
+        el.get_automation_id().ok(),
+        el.get_name().ok(),
+    )
+}
+
+#[cfg(windows)]
+fn cached_identity(el: &UIElement) -> UiaIdentity {
+    identity(
+        el.get_runtime_id().unwrap_or_default(),
+        el.get_cached_control_type().ok(),
+        el.get_cached_automation_id().ok(),
+        el.get_cached_name().ok(),
+    )
+}
+
+/// Finds the live element behind an observed reference, or refuses.
+#[cfg(windows)]
+fn find_live_element(target: &CachedUiaTarget) -> Result<UIElement> {
+    let automation = UIAutomation::new()
+        .map_err(|e| ExoError::InvalidInput(format!("UIAutomation init failed: {e}")))?;
+    let root = automation
+        .element_from_handle(Handle::from(target.hwnd))
+        .map_err(|e| {
+            ExoError::InvalidInput(format!("Target window handle no longer valid: {e}"))
+        })?;
+    let cond = automation
+        .create_true_condition()
+        .map_err(|e| ExoError::InvalidInput(format!("UIAutomation condition failed: {e}")))?;
+    let mut all = root
+        .find_all(TreeScope::Descendants, &cond)
+        .map_err(|e| ExoError::InvalidInput(format!("UIAutomation find_all failed: {e}")))?;
+    if !target.runtime_id.is_empty() {
+        all.retain(|el| el.get_runtime_id().is_ok_and(|id| id == target.runtime_id));
     }
-    if el.get_pattern::<UITogglePattern>().is_ok() {
-        patterns.push("toggle".to_string());
+    let live: Vec<UiaIdentity> = all.iter().map(read_identity).collect();
+    let index = resolve_uia_target(target, &live).map_err(ExoError::NotFound)?;
+    Ok(all.swap_remove(index))
+}
+
+/// Where the observed control is right now: `(center_x, center_y, w, h)`.
+#[cfg(windows)]
+pub(crate) fn live_target_rect(target: &CachedUiaTarget) -> Result<(i32, i32, i32, i32)> {
+    let el = find_live_element(target)?;
+    let hidden = || {
+        ExoError::NotFound(format!(
+            "Element #{} ('{}') is no longer visible; re-run tca_screen_observe",
+            target.ref_id, target.name
+        ))
+    };
+    if el.is_offscreen().unwrap_or(false) {
+        return Err(hidden());
     }
-    if el.get_pattern::<UISelectionItemPattern>().is_ok() {
-        patterns.push("select".to_string());
+    let rect = el.get_bounding_rectangle().map_err(|_| hidden())?;
+    let (w, h) = (rect.get_width(), rect.get_height());
+    if w <= 0 || h <= 0 {
+        return Err(hidden());
     }
-    if el.get_pattern::<UIExpandCollapsePattern>().is_ok() {
-        patterns.push("expand-collapse".to_string());
-    }
-    (patterns, value_preview)
+    Ok((rect.get_left() + w / 2, rect.get_top() + h / 2, w, h))
 }
 
 #[cfg(windows)]
@@ -289,9 +588,15 @@ pub(crate) fn inspect_window_uia_win32(
         .create_true_condition()
         .map_err(|e| ExoError::InvalidInput(format!("UIAutomation condition failed: {e}")))?;
 
+    let failed = |e| ExoError::InvalidInput(format!("UIAutomation could not read the window: {e}"));
+    let request = automation.create_cache_request().map_err(failed)?;
+    for property in CACHED {
+        request.add_property(*property).map_err(failed)?;
+    }
     let all = root
-        .find_all(TreeScope::Descendants, &cond)
-        .map_err(|e| ExoError::InvalidInput(format!("UIAutomation find_all failed: {e}")))?;
+        .find_all_build_cache(TreeScope::Descendants, &cond, &request)
+        .map_err(failed)?;
+    let mut names = RefNames::for_window(win.hwnd);
 
     let total_scanned = all.len();
     let mut elements = Vec::with_capacity(cap.min(total_scanned));
@@ -303,10 +608,10 @@ pub(crate) fn inspect_window_uia_win32(
             truncated = true;
             break;
         }
-        if el.is_offscreen().unwrap_or(false) {
+        if el.is_cached_offscreen().unwrap_or(false) {
             continue;
         }
-        let Ok(rect) = el.get_bounding_rectangle() else {
+        let Ok(rect) = el.get_cached_bounding_rectangle() else {
             continue;
         };
         let w = rect.get_width();
@@ -315,20 +620,17 @@ pub(crate) fn inspect_window_uia_win32(
             continue;
         }
 
-        let control_type = el
-            .get_control_type()
-            .map(|ct| format!("{ct:?}"))
-            .unwrap_or_else(|_| "Unknown".to_string());
-        let name = el.get_name().unwrap_or_default().trim().to_string();
-        let automation_id = el
-            .get_automation_id()
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+        let UiaIdentity {
+            runtime_id,
+            control_type,
+            automation_id,
+            name: clean_name,
+        } = cached_identity(&el);
+        let unnamed = clean_name.starts_with("<unnamed:");
 
-        let (patterns, value_preview) = detect_patterns_and_value(&el);
+        let (patterns, value_preview) = cached_patterns_and_value(&el);
 
-        if name.is_empty()
+        if unnamed
             && automation_id.is_none()
             && (patterns.is_empty() || !is_interactive_control_type(&control_type))
         {
@@ -339,18 +641,9 @@ pub(crate) fn inspect_window_uia_win32(
         let cy = rect.get_top() + h / 2;
         let norm_x = normalize_coord(cx, screen.x, screen.w);
         let norm_y = normalize_coord(cy, screen.y, screen.h);
-        let enabled = el.is_enabled().unwrap_or(true);
-        let clean_name: String = if name.is_empty() {
-            automation_id
-                .clone()
-                .unwrap_or_else(|| format!("<unnamed:{control_type}>"))
-        } else {
-            redact_secrets(&name).chars().take(100).collect()
-        };
-
+        let enabled = el.is_cached_enabled().unwrap_or(true);
         let index = elements.len() + 1;
-        let ref_id = format!("e{index}");
-        let runtime_id = el.get_runtime_id().unwrap_or_default();
+        let ref_id = names.name(&runtime_id);
 
         cache_map.insert(
             ref_id.clone(),
@@ -418,54 +711,7 @@ pub(crate) fn execute_uia_pattern_win32(
 
     wake_chromium_uia(target.hwnd);
 
-    let automation = UIAutomation::new()
-        .map_err(|e| ExoError::InvalidInput(format!("UIAutomation init failed: {e}")))?;
-    let root = automation
-        .element_from_handle(Handle::from(target.hwnd))
-        .map_err(|e| {
-            ExoError::InvalidInput(format!("Target window handle no longer valid: {e}"))
-        })?;
-    let cond = automation
-        .create_true_condition()
-        .map_err(|e| ExoError::InvalidInput(format!("UIAutomation condition failed: {e}")))?;
-    let all = root
-        .find_all(TreeScope::Descendants, &cond)
-        .map_err(|e| ExoError::InvalidInput(format!("UIAutomation find_all failed: {e}")))?;
-
-    let matched = all
-        .into_iter()
-        .find(|el| {
-            if !target.runtime_id.is_empty()
-                && let Ok(rid) = el.get_runtime_id()
-                && rid == target.runtime_id
-            {
-                return true;
-            }
-            let aid_ok = match &target.automation_id {
-                Some(expected_aid) => el
-                    .get_automation_id()
-                    .ok()
-                    .is_some_and(|a| a.trim() == expected_aid),
-                None => false,
-            };
-            if aid_ok {
-                return true;
-            }
-            let name = el.get_name().unwrap_or_default();
-            let ct = el
-                .get_control_type()
-                .map(|c| format!("{c:?}"))
-                .unwrap_or_default();
-            !target.name.starts_with("<unnamed:")
-                && name.trim() == target.name
-                && ct == target.control_type
-        })
-        .ok_or_else(|| {
-            ExoError::NotFound(format!(
-                "Element #{} ('{}') disappeared or changed; re-run tca_screen_observe",
-                target.ref_id, target.name
-            ))
-        })?;
+    let matched = find_live_element(&target)?;
 
     let op_norm = op.trim().to_ascii_lowercase();
     match op_norm.as_str() {
@@ -589,4 +835,81 @@ pub fn inspect_window_uia(title_query: Option<&str>, max_nodes: usize) -> Result
 /// `collapse`, `focus`) on a previously observed `#eN` element without hijacking the cursor.
 pub fn execute_uia_pattern_on_ref(ref_id: &str, op: &str, value: Option<&str>) -> Result<String> {
     crate::platform::current_backend().execute_accessibility_pattern(ref_id, op, value)
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::*;
+
+    fn live(rid: &[i32], ct: &str, aid: Option<&str>, name: &str) -> UiaIdentity {
+        UiaIdentity {
+            runtime_id: rid.to_vec(),
+            control_type: ct.to_string(),
+            automation_id: aid.map(ToString::to_string),
+            name: name.to_string(),
+        }
+    }
+
+    fn observed(id: &UiaIdentity) -> CachedUiaTarget {
+        CachedUiaTarget {
+            ref_id: "e1".to_string(),
+            index: 1,
+            hwnd: 1,
+            runtime_id: id.runtime_id.clone(),
+            control_type: id.control_type.clone(),
+            name: id.name.clone(),
+            automation_id: id.automation_id.clone(),
+            patterns: Vec::new(),
+            x: 0,
+            y: 0,
+            w: 1,
+            h: 1,
+            norm_x: 0,
+            norm_y: 0,
+        }
+    }
+
+    #[test]
+    fn picks_the_observed_row_among_identical_buttons() {
+        let rows: Vec<_> = (0..5)
+            .map(|i| live(&[42, i], "Button", Some("del"), "Delete"))
+            .collect();
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(resolve_uia_target(&observed(row), &rows), Ok(i));
+        }
+    }
+
+    #[test]
+    fn never_falls_back_to_a_lookalike_when_the_control_is_gone() {
+        let rows = [
+            live(&[42, 1], "Button", Some("del"), "Delete"),
+            live(&[42, 2], "Button", Some("del"), "Delete"),
+        ];
+        let err = resolve_uia_target(&observed(&rows[0]), &rows[1..]).expect_err("gone");
+        assert!(err.contains("disappeared"), "{err}");
+    }
+
+    #[test]
+    fn refuses_a_recycled_or_relabelled_control() {
+        let play = live(&[42, 1], "Button", None, "Play");
+        let pause = live(&[42, 1], "Button", None, "Pause");
+        let err = resolve_uia_target(&observed(&play), &[pause]).expect_err("relabelled");
+        assert!(err.contains("Pause"), "{err}");
+
+        let field = live(&[42, 3], "Edit", Some("q"), "old text");
+        let typed = live(&[42, 3], "Edit", Some("q"), "new text");
+        assert_eq!(resolve_uia_target(&observed(&field), &[typed]), Ok(0));
+    }
+
+    #[test]
+    fn without_a_runtime_id_only_a_unique_match_is_accepted() {
+        let ok = live(&[], "Button", None, "OK");
+        let other = live(&[], "Button", Some("x"), "OK");
+        assert_eq!(
+            resolve_uia_target(&observed(&ok), &[other, ok.clone()]),
+            Ok(1)
+        );
+        let err = resolve_uia_target(&observed(&ok), &[ok.clone(), ok.clone()]).expect_err("two");
+        assert!(err.contains("ambiguous"), "{err}");
+    }
 }

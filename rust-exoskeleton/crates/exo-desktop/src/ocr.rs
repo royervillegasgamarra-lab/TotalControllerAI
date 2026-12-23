@@ -452,21 +452,30 @@ where
 {
     let cap = max_wait_ms.clamp(250, 15_000);
     let started = Instant::now();
+    let mut read: Option<(u64, Instant)> = None;
     loop {
         if is_aborted() {
             return Err(ExoError::InvalidInput(
                 "wait-text aborted by Escx2 / Mouse-Opposition kill switch".to_string(),
             ));
         }
-        if let Some(hit) = find_ocr_text_target(query, window_title, true)? {
-            return Ok(hit);
+        // Reading a whole window is slow, so it is done when the screen changes; also now and
+        // then, because a small text may change too little to be noticed.
+        let now = crate::capture::fast_screen_dhash_probe();
+        let same = matches!((read, now), (Some((hash, at)), Some(now))
+            if hash == now && at.elapsed() < Duration::from_millis(1_200));
+        if !same {
+            if let Some(hit) = find_ocr_text_target(query, window_title, true)? {
+                return Ok(hit);
+            }
+            read = now.map(|hash| (hash, Instant::now()));
         }
         if (started.elapsed().as_millis() as u64) >= cap {
             return Err(ExoError::NotFound(format!(
                 "Text '{query}' did not appear on screen within {cap} ms"
             )));
         }
-        thread::sleep(Duration::from_millis(220));
+        thread::sleep(Duration::from_millis(if same { 60 } else { 150 }));
     }
 }
 

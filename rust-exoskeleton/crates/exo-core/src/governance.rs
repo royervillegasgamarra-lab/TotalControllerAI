@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::privacy::{redact_secrets, truncate_utf8_budget};
+use crate::privacy::{elide_middle, redact_json, truncate_utf8_budget};
 use crate::{ExoError, Result};
 
 /// Default hard budget for MCP / CLI tool outputs aimed at an LLM context window (6 KiB).
@@ -104,63 +104,114 @@ pub fn verify_intent_digest(
     Ok(actual)
 }
 
-fn shrink_json_arrays(val: &mut Value, max_items: usize) -> bool {
-    let mut shrunk = false;
+/// Lists an agent cannot safely lose entries from: dropping one hides a failure.
+const CRITICAL_LISTS: &[&str] = &["steps", "diagnostics"];
+
+/// Trims arrays to `max_items`; critical lists are only touched when `critical` is set.
+fn shrink_json_arrays(val: &mut Value, max_items: usize, critical: bool) {
     match val {
         Value::Array(arr) => {
-            if arr.len() > max_items {
-                arr.truncate(max_items);
-                shrunk = true;
-            }
+            arr.truncate(max_items);
             for item in arr.iter_mut() {
-                shrunk |= shrink_json_arrays(item, max_items);
+                shrink_json_arrays(item, max_items, critical);
             }
         }
         Value::Object(map) => {
-            for (_k, v) in map.iter_mut() {
-                shrunk |= shrink_json_arrays(v, max_items);
+            for (key, v) in map.iter_mut() {
+                match v {
+                    Value::Array(items) if CRITICAL_LISTS.contains(&key.as_str()) => {
+                        if critical {
+                            items.truncate(max_items);
+                        }
+                        for item in items.iter_mut() {
+                            shrink_json_arrays(item, max_items, critical);
+                        }
+                    }
+                    _ => shrink_json_arrays(v, max_items, critical),
+                }
             }
         }
         _ => {}
     }
-    shrunk
+}
+
+/// Elides the middle of every string longer than `max_bytes`. Text inside `diagnostics` is left
+/// whole unless `critical` is set.
+fn elide_json_strings(val: &mut Value, max_bytes: usize, critical: bool) {
+    match val {
+        Value::String(s) if s.len() > max_bytes => *s = elide_middle(s, max_bytes).0,
+        Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                elide_json_strings(item, max_bytes, critical);
+            }
+        }
+        Value::Object(map) => {
+            for (key, v) in map.iter_mut() {
+                if critical || key != "diagnostics" {
+                    elide_json_strings(v, max_bytes, critical);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Redacts every text of the value and measures the result as it will be sent.
+fn redact_and_measure(mut value: Value) -> (Value, usize) {
+    redact_json(&mut value);
+    let size = serde_json::to_string(&value).map_or(0, |raw| raw.len());
+    (value, size)
 }
 
 /// Enforces a strict byte budget and secret redaction on any JSON Value destined for an LLM agent.
-/// Progressively trims large arrays first to keep valid structured JSON, falling back to UTF-8 preview.
-pub fn enforce_json_budget(mut value: Value, max_bytes: usize) -> Value {
+///
+/// Whatever is cut, the result stays structured: scalar fields such as exit codes always survive,
+/// long texts keep both ends, and failure lists are the last thing to shrink.
+pub fn enforce_json_budget(value: Value, max_bytes: usize) -> Value {
     let budget = max_bytes.max(512);
-    let Ok(initial_raw) = serde_json::to_string(&value) else {
+    let (mut value, original_bytes) = redact_and_measure(value);
+    if original_bytes <= budget {
         return value;
-    };
-    let redacted_initial = redact_secrets(&initial_raw);
-    if redacted_initial.len() <= budget {
-        return serde_json::from_str(&redacted_initial).unwrap_or(value);
     }
 
-    let original_bytes = redacted_initial.len();
-    for cap in [25usize, 12, 6, 3] {
-        shrink_json_arrays(&mut value, cap);
-        if let Value::Object(ref mut map) = value {
-            map.insert("budgetTruncated".to_string(), Value::Bool(true));
-            map.insert("originalBytes".to_string(), json!(original_bytes));
-            map.insert("budgetBytes".to_string(), json!(budget));
-            map.insert(
-                "paginationHint".to_string(),
-                json!(
-                    "Narrow scope/subPath/limit to inspect remaining items within context budget."
-                ),
-            );
+    if let Value::Object(ref mut map) = value {
+        map.insert("budgetTruncated".to_string(), Value::Bool(true));
+        map.insert("originalBytes".to_string(), json!(original_bytes));
+        map.insert("budgetBytes".to_string(), json!(budget));
+        map.insert(
+            "paginationHint".to_string(),
+            json!("Narrow scope/subPath/limit to inspect remaining items within context budget."),
+        );
+    }
+    let half = budget / 2;
+    // (max items per array, max bytes per string, whether failure lists may shrink too)
+    let stages = [
+        (25, usize::MAX, false),
+        (12, usize::MAX, false),
+        (6, half, false),
+        (3, half / 2, false),
+        (3, half / 4, false),
+        (3, 256, false),
+        (50, 1_000, true),
+        (25, 400, true),
+        (12, 256, true),
+        (6, 160, true),
+        (3, 120, true),
+    ];
+    for (items, text, critical) in stages {
+        shrink_json_arrays(&mut value, items, critical);
+        if text < usize::MAX {
+            elide_json_strings(&mut value, text, critical);
         }
-        if let Ok(candidate) = serde_json::to_string(&value) {
-            let clean = redact_secrets(&candidate);
-            if clean.len() <= budget {
-                return serde_json::from_str(&clean).unwrap_or(value);
-            }
+        let (candidate, size) = redact_and_measure(value);
+        if size <= budget {
+            return candidate;
         }
+        value = candidate;
     }
 
-    let (preview, _) = truncate_utf8_budget(&redacted_initial, budget.saturating_sub(180));
+    let raw = serde_json::to_string(&value).unwrap_or_default();
+    let (preview, _) = truncate_utf8_budget(&raw, budget.saturating_sub(180));
     json!({
         "budgetTruncated": true,
         "originalBytes": original_bytes,
@@ -223,5 +274,53 @@ mod tests {
             bounded.get("budgetTruncated").and_then(Value::as_bool),
             Some(true)
         );
+    }
+
+    #[test]
+    fn json_budget_keeps_scalars_text_ends_and_every_failure() {
+        let long = format!("HEAD{}TAIL", "\"x\"\\".repeat(4_000));
+        let exec = enforce_json_budget(json!({ "exitCode": 3, "stdout": long }), 6 * 1024);
+        assert_eq!(exec["exitCode"], 3);
+        let out = exec["stdout"].as_str().expect("stdout survives");
+        assert!(out.starts_with("HEAD") && out.ends_with("TAIL"), "{out}");
+
+        let diags: Vec<Value> = (0..30)
+            .map(|i| json!({ "test": format!("t{i}"), "message": "expected u32, found &str" }))
+            .collect();
+        let verify = enforce_json_budget(
+            json!({ "steps": [{ "diagnostics": diags, "detail": "z".repeat(30_000) }] }),
+            6 * 1024,
+        );
+        assert!(serde_json::to_string(&verify).expect("json").len() <= 6 * 1024);
+        assert_eq!(
+            verify["steps"][0]["diagnostics"]
+                .as_array()
+                .expect("diagnostics")
+                .len(),
+            30
+        );
+    }
+
+    #[test]
+    fn json_budget_applies_even_when_redaction_would_break_the_json() {
+        let payload = json!({ "content": format!("x password=1;{}", "y".repeat(20_000)) });
+        let bounded = enforce_json_budget(payload, 2_000);
+        assert!(serde_json::to_string(&bounded).expect("json").len() <= 2_000);
+    }
+
+    #[test]
+    fn secrets_never_pass_because_of_quotes_or_newlines_around_them() {
+        let payload = json!({
+            "stdout": "a \"quoted\" line\nDB_PASSWORD=hunter2hunter2\nthe \"end\"",
+            "nested": [{ "apiKey": "abcdef123456" }],
+            "exitCode": 0
+        });
+        let clean = enforce_json_budget(payload, 6 * 1024);
+        assert_eq!(
+            clean["stdout"],
+            "a \"quoted\" line\nDB_PASSWORD=[REDACTED]\nthe \"end\""
+        );
+        assert_eq!(clean["nested"][0]["apiKey"], "[REDACTED]");
+        assert_eq!(clean["exitCode"], 0);
     }
 }
