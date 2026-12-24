@@ -294,12 +294,22 @@ pub fn process_mcp_message(paths: &ControlPaths, msg: &Value) -> Option<Value> {
             let mut payload = call_res.unwrap_or_else(
                 |err| json!({ "ok": false, "tool": name, "error": err.to_string() }),
             );
-            // Images travel in their own block, outside the text budget.
+            // Images travel in their own block, outside the text budget, and also mirror
+            // to `captures/latest_view.b64.txt` (`DATA:<mime>:<b64>`) so text-only MCP hosts
+            // can inspect every Blender render or desktop capture with zero external APIs.
             let inline_img = payload
                 .as_object_mut()
                 .and_then(|obj| obj.remove("__exoInlineImage"))
                 .filter(|img| img["data"].is_string() && img["mimeType"].is_string())
                 .map(|img| {
+                    if let (Some(data), Some(mime)) =
+                        (img["data"].as_str(), img["mimeType"].as_str())
+                        && let Some(bridge_path) =
+                            write_vision_bridge(&paths.captures_dir, data, mime)
+                        && let Some(obj) = payload.as_object_mut()
+                    {
+                        obj.insert("visionBridge".to_string(), json!(bridge_path));
+                    }
                     json!({ "type": "image", "data": img["data"], "mimeType": img["mimeType"] })
                 });
             // So does source code, that JSON would escape and the budget would cut anywhere.
@@ -727,6 +737,23 @@ pub fn run_stdio_server(paths: &ControlPaths) -> exo_core::Result<()> {
     Ok(())
 }
 
+fn write_vision_bridge(
+    captures_dir: &std::path::Path,
+    data_b64: &str,
+    mime: &str,
+) -> Option<String> {
+    std::fs::create_dir_all(captures_dir).ok()?;
+    let target = captures_dir.join("latest_view.b64.txt");
+    let tmp = captures_dir.join("latest_view.b64.tmp");
+    let body = format!("DATA:{mime}:{data_b64}");
+    if std::fs::write(&tmp, &body).is_ok() && std::fs::rename(&tmp, &target).is_ok() {
+        return Some(target.to_string_lossy().to_string());
+    }
+    let _ = std::fs::remove_file(&tmp);
+    std::fs::write(&target, &body).ok()?;
+    Some(target.to_string_lossy().to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -985,5 +1012,26 @@ mod tests {
         assert_eq!(s.reply()["error"]["code"], -32602);
         s.send(modern(1, "tools/call", json!({ "name": "nope" })));
         assert_eq!(s.reply()["error"]["code"], -32602);
+    }
+
+    #[test]
+    fn vision_bridge_writes_and_overwrites_latest_view() {
+        let dir =
+            std::env::temp_dir().join(format!("tca_vision_bridge_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let captures_dir = dir.join("captures");
+        let p1 = write_vision_bridge(&captures_dir, "AAAA", "image/jpeg").expect("bridge path");
+        assert!(p1.ends_with("latest_view.b64.txt"));
+        assert_eq!(
+            std::fs::read_to_string(&p1).expect("read1"),
+            "DATA:image/jpeg:AAAA"
+        );
+        let p2 = write_vision_bridge(&captures_dir, "BBBB", "image/png").expect("bridge path 2");
+        assert_eq!(p1, p2);
+        assert_eq!(
+            std::fs::read_to_string(&p2).expect("read2"),
+            "DATA:image/png:BBBB"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
