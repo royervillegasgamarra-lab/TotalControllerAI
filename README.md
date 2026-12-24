@@ -1,6 +1,6 @@
-# TotalControllerAI v3.1
+# TotalControllerAI v4.0
 
-> **I built TotalControllerAI because I wanted every AI coding agent I use — Claude Code, Codex, Antigravity, Cursor, Gemini CLI, or even Web AIs — to have a single ultra-light native Rust System-2 engine (`~7.7 MB` RAM, `≤ 25 MB` O(1) disk, zero artificial RAM blocks, `0.30–0.49 ms` warm code localization, persistent 90s-TTL LSP pool, `145 ms` in-process WinRT OCR, `51–63 ms` fast JPEG vision, multi-monitor + clipboard + window mastery, Windows + Linux) with real AST verification, live Blender Live v3.2 sculpting + Silhouette IoU, browser CDP, self-evolution, and an engine-synced, capture-excluded 3D Neural Orb v3.3.**
+> **I built TotalControllerAI because I wanted every AI coding agent I use — Claude Code, Codex, Antigravity, Cursor, Gemini CLI, or even Web AIs — to have a single ultra-light native Rust System-2 engine (`~7.7 MB` RAM, `≤ 25 MB` O(1) disk, zero artificial RAM blocks, `0.30–0.49 ms` warm code localization, persistent 90s-TTL LSP pool, `145 ms` in-process WinRT OCR, `51–63 ms` fast JPEG vision, multi-monitor + clipboard + window mastery, Windows + Linux) with real AST verification, Blender Live sculpting + Silhouette IoU, browser CDP, self-evolution, and an engine-synced, capture-excluded 3D Neural Orb.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-2024%20Edition%20%7C%20Zero--Tokio-orange.svg)](rust-exoskeleton/Cargo.toml)
@@ -18,7 +18,7 @@ When I used LLM coding agents on an 8 GB RAM laptop, I kept running into the sam
 - Heavy Node/Python/Electron MCP servers ate hundreds of megabytes of RAM just sitting idle, and long sessions bloated logs and checkpoints endlessly on disk.
 - Automating the browser hijacked my mouse, desktop automation was blind to canvas/Electron apps, and 3D work in Blender had no visual or geometric verification loop.
 
-So I built **TotalControllerAI v3.1** as a single compiled native Rust binary (`~5.67 MB`, Rust Edition 2024, Zero-Tokio, ThinLTO) that plugs straight into **any host AI** over MCP (`2025-11-25` / `2025-06-18` / `2025-03-26` / `2024-11-05`). Your AI keeps 100% of the reasoning — TotalControllerAI gives it deterministic System-2 eyes, hands, memory, and verification with **zero artificial RAM blocking** while keeping idle footprint minimal.
+So I built **TotalControllerAI v4.0** as a single compiled native Rust binary (`~9.5 MB`, Rust Edition 2024, Zero-Tokio, ThinLTO) that plugs straight into **any host AI** over MCP (`2025-11-25` / `2025-06-18` / `2025-03-26` / `2024-11-05`). Your AI keeps 100% of the reasoning — TotalControllerAI gives it deterministic System-2 eyes, hands, memory, and verification with **zero artificial RAM blocking** while keeping idle footprint minimal.
 
 ---
 
@@ -27,7 +27,7 @@ So I built **TotalControllerAI v3.1** as a single compiled native Rust binary (`
 Just paste this single prompt into **Claude Code, Codex CLI, Antigravity, Cursor, or Gemini CLI**:
 
 ```text
-Install TotalControllerAI v3.1 following https://raw.githubusercontent.com/royervillegasgamarra-lab/TotalControllerAI/main/llms-install.md
+Install TotalControllerAI following https://raw.githubusercontent.com/royervillegasgamarra-lab/TotalControllerAI/main/llms-install.md
 ```
 
 ### 1-Click IDE Deep Links & Direct CLI Commands

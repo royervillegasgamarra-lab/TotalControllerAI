@@ -1,6 +1,6 @@
 # Installation & Connection Guide — TotalControllerAI v4
 
-TotalControllerAI ships as a single native Rust binary (`totalcontrollerai.exe` on Windows, `totalcontrollerai` on Linux, `~5.4 MB`, Zero-Tokio, `~7 MB` active RAM) and works across **4 connection modes**:
+TotalControllerAI ships as a single native Rust binary (`totalcontrollerai.exe` on Windows, `totalcontrollerai` on Linux, `~9.5 MB` on Windows, `~11.8 MB` on Linux, Zero-Tokio, `~7 MB` active RAM) and works across **4 connection modes**:
 
 1. **Local MCP (`stdio`)** — Claude Code, OpenAI Codex CLI, Antigravity, Cursor, VS Code Copilot, Claude Desktop, Gemini CLI.
 2. **Web AI MCP URL (Streamable HTTP + Cloudflare Tunnel)** — Gemini Web Pro, Claude Web, ChatGPT Web Connectors.

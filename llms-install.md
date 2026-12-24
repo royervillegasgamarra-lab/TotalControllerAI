@@ -11,7 +11,7 @@
 ```powershell
 irm https://raw.githubusercontent.com/royervillegasgamarra-lab/TotalControllerAI/main/scripts/install.ps1 | iex
 ```
-This downloads the prebuilt native Rust executable (`totalcontrollerai.exe`, ~5.5–6.4 MB, Zero-Tokio) into `C:\TotalControllerAI\bin\totalcontrollerai.exe` and automatically registers it (creating `.tca.bak` backups first) in:
+This downloads the prebuilt native Rust executable (`totalcontrollerai.exe`, ~9.5 MB, Zero-Tokio) into `C:\TotalControllerAI\bin\totalcontrollerai.exe` and automatically registers it (creating `.tca.bak` backups first) in:
 - Claude Code (`~/.claude.json`)
 - OpenAI Codex CLI (`~/.codex/config.toml`)
 - Antigravity (`~/.gemini/config/mcp_config.json`)
