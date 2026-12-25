@@ -35,7 +35,9 @@ const PORT = Number(getFlag("--port") || process.env.TCA_HTTP_PORT || 3847);
 const HOST = "127.0.0.1";
 const ALLOW_WRITE = args.includes("--allow-write");
 const ROTATE_TOKEN = args.includes("--rotate-token");
-const TOKEN_FILE = join(CONTROL_ROOT, "memory", ".mcp-http-token");
+// The state folder of the engine (`state_root` in exo-core).
+const STATE_ROOT = process.env.TOTALCONTROLLER_STATE_DIR?.trim() || CONTROL_ROOT;
+const TOKEN_FILE = join(STATE_ROOT, "memory", ".mcp-http-token");
 
 function loadOrCreateToken() {
   const explicit = getFlag("--token") || process.env.TCA_HTTP_TOKEN;
@@ -46,7 +48,7 @@ function loadOrCreateToken() {
   }
   const fresh = randomBytes(24).toString("hex");
   try {
-    mkdirSync(join(CONTROL_ROOT, "memory"), { recursive: true });
+    mkdirSync(join(STATE_ROOT, "memory"), { recursive: true });
     writeFileSync(TOKEN_FILE, fresh + "\n", "utf8");
   } catch {
     // Fallback to ephemeral in-memory token if memory dir is read-only
@@ -72,6 +74,7 @@ const ALLOWED_ORIGINS = new Set([
 const READ_ONLY_CALLS = {
   tca_orient: true,
   tca_code_localize: true,
+  tca_context_pack: true,
   tca_code_map: true,
   tca_code_impact: true,
   tca_code_search: true,

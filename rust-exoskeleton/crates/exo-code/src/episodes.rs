@@ -13,7 +13,9 @@ use std::time::{Duration, Instant};
 use exo_core::Result;
 use exo_core::config::{ControlPaths, normalize_rel_path};
 use exo_core::privacy::{is_sensitive_path, redact_secrets};
+use exo_core::shelf;
 use exo_core::trajectories::error_signature;
+use exo_core::workspaces::project_key;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -48,7 +50,7 @@ pub struct Failure {
     code: String,
     /// The message without names, numbers and paths.
     shape: String,
-    message: String,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -92,9 +94,9 @@ fn store(paths: &ControlPaths) -> PathBuf {
 }
 
 pub fn load(paths: &ControlPaths) -> Vec<Episode> {
-    fs::read(store(paths))
+    shelf::read(&store(paths))
         .ok()
-        .and_then(|raw| serde_json::from_slice(&raw).ok())
+        .flatten()
         .unwrap_or_default()
 }
 
@@ -108,13 +110,7 @@ fn save(paths: &ControlPaths, mut list: Vec<Episode>) -> Result<()> {
         });
         list.truncate(MAX_EPISODES);
     }
-    fs::create_dir_all(&paths.memory_dir)?;
-    let tmp = paths
-        .memory_dir
-        .join(format!(".episodes.{}.tmp", std::process::id()));
-    fs::write(&tmp, serde_json::to_vec_pretty(&list)?)?;
-    fs::rename(&tmp, store(paths))?;
-    Ok(())
+    shelf::write(&store(paths), &list)
 }
 
 fn now() -> String {
@@ -173,11 +169,14 @@ pub fn failed(
     if errors.is_empty() {
         return None;
     }
-    let project = repo.to_string_lossy().to_string();
+    let project = project_key(repo);
+    let folder = repo.to_string_lossy().to_string();
+    // Another session may be learning at the same time, and in the same file.
+    let own = shelf::hold(&paths.memory_dir).ok()?;
     let mut list = load(paths);
 
     // The hints given for this very error did not solve it.
-    let before = with_open(|open| open.remove(&project)).filter(|o| o.at.elapsed() < WINDOW);
+    let before = with_open(|open| open.remove(&folder)).filter(|o| o.at.elapsed() < WINDOW);
     let mut changed = false;
     if let Some(before) = &before {
         for id in &before.hinted {
@@ -217,6 +216,7 @@ pub fn failed(
     if changed {
         let _ = save(paths, list);
     }
+    drop(own);
 
     let named = report
         .steps
@@ -249,7 +249,7 @@ pub fn failed(
         undone: Vec::new(),
         hinted,
     };
-    with_open(|open| open.insert(project, entry));
+    with_open(|open| open.insert(folder, entry));
     (!said.is_empty()).then(|| json!(said))
 }
 
@@ -268,11 +268,12 @@ fn hash(repo: &Path, rel: &str) -> String {
 
 /// Notes a check that passed. Returns the episode if there was something to learn.
 pub fn passed(paths: &ControlPaths, repo: &Path, report: &VerifyReport) -> Option<String> {
-    let project = repo.to_string_lossy().to_string();
+    let project = project_key(repo);
+    let folder = repo.to_string_lossy().to_string();
     let open = with_open(|open| {
-        let o = open.get(&project)?;
+        let o = open.get(&folder)?;
         if o.at.elapsed() >= WINDOW {
-            open.remove(&project);
+            open.remove(&folder);
             return None;
         }
         // It only counts if what failed was checked again.
@@ -285,9 +286,10 @@ pub fn passed(paths: &ControlPaths, repo: &Path, report: &VerifyReport) -> Optio
         if !o.steps.iter().all(checked) || same {
             return None;
         }
-        open.remove(&project)
+        open.remove(&folder)
     })?;
 
+    let _own = shelf::hold(&paths.memory_dir).ok()?;
     let mut list = load(paths);
     let mut diffs: Vec<(String, String)> = Vec::new();
     for (rel, old) in &open.files {
@@ -361,6 +363,27 @@ pub fn passed(paths: &ControlPaths, repo: &Path, report: &VerifyReport) -> Optio
     learned
 }
 
+/// What was learned in a project that is about these files or these words, the most proven first.
+pub fn about(list: &[Episode], repo: &Path, files: &[String], words_: &str) -> Vec<Episode> {
+    let project = project_key(repo);
+    let wanted = words(words_);
+    let weight = |e: &Episode| {
+        let same_file = files.contains(&e.file) || e.helped_in.iter().any(|f| files.contains(f));
+        let common = words(&e.error.message).intersection(&wanted).count();
+        (
+            usize::from(same_file) * 8 + common.min(6),
+            e.helped_in.len(),
+        )
+    };
+    let mut found: Vec<Episode> = list
+        .iter()
+        .filter(|e| e.project == project && e.state != State::Retired && weight(e).0 >= 3)
+        .cloned()
+        .collect();
+    found.sort_by_key(|e| std::cmp::Reverse((weight(e), e.seen)));
+    found
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -430,6 +453,63 @@ mod tests {
         }
         assert_eq!(load(&paths)[0].state, State::Retired);
         assert!(failed(&paths, &repo, &check(false, msg), &[]).is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn what_is_learned_in_a_worktree_is_known_in_the_others_and_in_no_other_project() {
+        let root = std::env::temp_dir().join(format!("tca_episodes_two_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let paths = ControlPaths::from_root(root.join("ctrl"));
+        let main = root.join("shop");
+        let folder = |name: &str| {
+            let tree = root.join("wt").join(name);
+            fs::create_dir_all(tree.join("src")).expect("tree");
+            let git = main.join(".git/worktrees").join(name);
+            fs::write(tree.join(".git"), format!("gitdir: {}\n", git.display())).expect(".git");
+            tree
+        };
+        let (a, b) = (folder("agent-a"), folder("agent-b"));
+        assert_eq!(project_key(&a), project_key(&main));
+        assert_eq!(project_key(&a.join("src")), project_key(&main.join("src")));
+        assert_ne!(project_key(&a), project_key(&root));
+
+        let ws = resolve_workspace(&paths, Some(&a.to_string_lossy())).expect("ws");
+        let mut report = run_verify_pipeline(&ws, &VerifyOptions::default());
+        let mut check = |ok: bool| {
+            let mut d = crate::diagnostics::Diagnostic::new("cannot find value `total` here");
+            d.file = Some("src/tax.rs".to_string());
+            d.code = Some("E0425".to_string());
+            let mut step = VerifyStepResult::default();
+            step.step = "cargo-check".to_string();
+            step.ok = ok;
+            step.diagnostics = (!ok).then(|| vec![d]);
+            report.steps = vec![step];
+            report.ok = ok;
+            report.clone()
+        };
+        fs::write(a.join("src/tax.rs"), "total\n").expect("write");
+        assert!(failed(&paths, &a, &check(false), &[]).is_none());
+        fs::write(a.join("src/tax.rs"), "self.total\n").expect("write");
+        let id = passed(&paths, &a, &check(true)).expect("learned");
+
+        fs::write(b.join("src/tax.rs"), "total\n").expect("write");
+        let hint = failed(&paths, &b, &check(false), &[]).expect("it is told");
+        assert!(
+            hint[0]
+                .as_str()
+                .is_some_and(|h| h.contains(&id) && h.contains("self.total"))
+        );
+
+        let list = load(&paths);
+        let files = ["src/tax.rs".to_string()];
+        assert_eq!(about(&list, &b, &files, "").len(), 1);
+        assert_eq!(about(&list, &main, &[], "cannot find value here").len(), 1);
+        assert!(about(&list, &b, &[], "other matters").is_empty());
+        assert!(
+            about(&list, &root, &files, "").is_empty(),
+            "another project"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }

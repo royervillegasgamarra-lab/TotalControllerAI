@@ -106,7 +106,8 @@ def _fingerprint():
     for obj in bpy.context.scene.objects:
         size = len(obj.data.vertices) if obj.type == "MESH" else 0
         place = tuple(round(v, 5) for row in obj.matrix_world for v in row)
-        mark = sum(round(v.co.length_squared, 5) for v in obj.data.vertices[:: max(1, size // 500)]) if size else 0
+        step = max(1, size // 500)
+        mark = sum(round(obj.data.vertices[i].co.length_squared, 5) for i in range(0, size, step)) if size else 0
         out.append((obj.name, obj.type, size, place, round(mark, 3), len(obj.modifiers)))
     return sorted(out)
 

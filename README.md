@@ -1,4 +1,4 @@
-# TotalControllerAI v4.0
+# TotalControllerAI v5.0
 
 > **I built TotalControllerAI because I wanted every AI coding agent I use — Claude Code, Codex, Antigravity, Cursor, Gemini CLI, or even Web AIs — to have a single ultra-light native Rust System-2 engine (`~7.7 MB` RAM, `≤ 25 MB` O(1) disk, zero artificial RAM blocks, `0.30–0.49 ms` warm code localization, persistent 90s-TTL LSP pool, `145 ms` in-process WinRT OCR, `51–63 ms` fast JPEG vision, multi-monitor + clipboard + window mastery, Windows + Linux) with real AST verification, Blender Live sculpting + Silhouette IoU, browser CDP, self-evolution, and an engine-synced, capture-excluded 3D Neural Orb.**
 
@@ -18,7 +18,7 @@ When I used LLM coding agents on an 8 GB RAM laptop, I kept running into the sam
 - Heavy Node/Python/Electron MCP servers ate hundreds of megabytes of RAM just sitting idle, and long sessions bloated logs and checkpoints endlessly on disk.
 - Automating the browser hijacked my mouse, desktop automation was blind to canvas/Electron apps, and 3D work in Blender had no visual or geometric verification loop.
 
-So I built **TotalControllerAI v4.0** as a single compiled native Rust binary (`~9.5 MB`, Rust Edition 2024, Zero-Tokio, ThinLTO) that plugs straight into **any host AI** over MCP (`2025-11-25` / `2025-06-18` / `2025-03-26` / `2024-11-05`). Your AI keeps 100% of the reasoning — TotalControllerAI gives it deterministic System-2 eyes, hands, memory, and verification with **zero artificial RAM blocking** while keeping idle footprint minimal.
+So I built **TotalControllerAI v5.0** as a single compiled native Rust binary (`~9.5 MB`, Rust Edition 2024, Zero-Tokio, ThinLTO) that plugs straight into **any host AI** over MCP (`2025-11-25` / `2025-06-18` / `2025-03-26` / `2024-11-05`). Your AI keeps 100% of the reasoning — TotalControllerAI gives it deterministic System-2 eyes, hands, memory, and verification with **zero artificial RAM blocking** while keeping idle footprint minimal.
 
 ---
 
@@ -132,21 +132,25 @@ After installing on Windows, press **`Ctrl + Alt + W`** (or run `tca-web` / `.\s
 
 ---
 
-## What's Inside v4 (19 `tca_*` Tools)
+## What's Inside v5 (20 `tca_*` Tools)
 
 | Area | Tools | What it does |
 |---|---|---|
-| **Read code** | `tca_orient`, `tca_code_localize`, `tca_code_map`, `tca_code_search`, `tca_code_impact`, `tca_code_lsp`, `tca_code_cbm_query` | Reads a symbol or a few lines instead of whole files, several parts in one call. With `knownHash` only what changed is sent. The project's language server gives definitions, types, callers and project-wide rename by symbol name. |
+| **Read code** | `tca_orient`, `tca_context_pack`, `tca_code_localize`, `tca_code_map`, `tca_code_search`, `tca_code_impact`, `tca_code_lsp`, `tca_code_cbm_query` | Reads a symbol or a few lines instead of whole files, several parts in one call. With `knownHash` only what changed is sent. `tca_context_pack` tells in 1.8 KB what changed, which tests see it and which errors were solved before. The project's language server gives definitions, types, callers and project-wide rename by symbol name. |
 | **Change code** | `tca_batch`, `tca_code_edit_tx`, `tca_code_ast_rewrite`, `tca_code_verify`, `tca_checkpoint` | Edit, check and read again in one call. What the edit breaks is undone and its errors come back whole; failures that were there before do not undo anything. Rust, TypeScript/JavaScript (Vitest, Jest, `node --test`) and Python (pytest, ruff, mypy). `falsify`, `mutate` and `bench` look for counterexamples, weak tests and timings. |
 | **Long work** | `tca_loop` | Tasks that are only closed when the engine's own checks pass. Other tests are frozen, and it pauses when it goes in circles. |
 | **Learn** | `tca_solve`, episodes | Remembers what fixed an error and brings it back as a `hint` when the error returns; hints that mislead are retired. `self-evolve` tries changes on a copy, by stages, and asks you before anything reaches the project. |
 | **Computer** | `tca_sys_and_memory`, `tca_browser`, `tca_screen_observe`, `tca_screen_act` | Background jobs and real terminals, files with undo (Recycle Bin), processes, public pages as clean text, a Chrome or Edge that stays connected, window controls without moving the mouse, and `expect` to check the result. |
 | **Blender** | `tca_3d_studio` | Works in the open Blender or in the background, with a sheet of views after every step, comparison with several reference pictures, mesh numbers, and the scene restored if a script fails. |
-| **Neural Orb** | automatic | One Orb for all sessions shows what is being done and how far along it is: reading, editing, compiling, testing, browsing, sculpting, waiting for you, done or failed. |
+| **Neural Orb** | automatic, or `orb: "eureka:pulse:4x faster"` in any call | One Orb for all sessions shows what is being done and how far along it is. The AI can also say how it is: a posture, a gesture and 32 bytes of text, without an extra turn. |
 
 Your permission is asked on your own screen before something leaves the computer or cannot be undone. See [SECURITY.md](SECURITY.md).
 
-**Fewer tools, fewer tokens:** `totalcontrollerai mcp --profile coding` (or `3d`, `desktop`, `full`; also `TOTALCONTROLLER_PROFILE`). The `coding` catalog takes about 6.5 KB and the full one 11.8 KB, against 24.5 KB in v3. `tca_sys_and_memory(domain="help", id="tca_batch")` explains one tool in full.
+**Fewer tools, fewer tokens:** `totalcontrollerai mcp --profile coding` (or `3d`, `desktop`, `full`; also `TOTALCONTROLLER_PROFILE`). The `coding` catalog takes about 6.5 KB and the full one 12 KB, against 24.5 KB in v3. `tca_sys_and_memory(domain="help", id="tca_batch")` explains one tool in full.
+
+**Apps that give up after a minute:** a call that needs longer answers `still_running` at 50 seconds. The same call again picks up the same work and gets its result; nothing runs twice.
+
+What is new in v5, why, and what was measured: [docs/V5.md](docs/V5.md).
 
 ### Quick CLI & Live Vision Commands
 ```powershell

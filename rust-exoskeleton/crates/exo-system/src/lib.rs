@@ -1,24 +1,24 @@
 //! Cross-platform system telemetry (RAM, CPU, disks, processes, TCP listening ports),
-//! OS-wide kernel exclusive file-handle lock (`share_mode(0)` on Windows, `flock` on Unix),
-//! and RAM Admission Governor.
+//! and the turn of heavy work among all the sessions.
 
 pub mod files;
 pub mod jobs;
 pub mod web;
 
 use std::collections::{BTreeMap, HashMap};
-use std::fs::{self, File, OpenOptions};
+#[cfg(any(test, target_os = "linux"))]
+use std::fs;
 use std::net::{Ipv4Addr, Ipv6Addr};
-#[cfg(unix)]
-use std::os::fd::AsRawFd;
-#[cfg(windows)]
-use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 #[cfg(windows)]
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use exo_core::admission::{self, Permit, Rules, free_ram_mb};
+use exo_core::config::ControlPaths;
+use exo_core::settings::Settings;
 use exo_core::{ExoError, Result};
 use serde::Serialize;
 use sysinfo::{
@@ -89,88 +89,90 @@ pub struct ListeningPort {
     pub process: Option<String>,
 }
 
-/// Kernel-enforced exclusive lock (`FILE_SHARE_NONE` / `share_mode(0)` on Windows;
-/// `flock(LOCK_EX | LOCK_NB)` on Unix/Linux). Guarantees at most ONE heavy verification or
-/// compilation task runs at any instant and releases automatically if the process exits/crashes.
+/// How many heavy tasks this process is inside of: the tests of a project that uses this lock run
+/// while whoever started them holds it.
+const HEAVY_DEPTH: &str = "TOTALCONTROLLER_HEAVY_DEPTH";
+static HEAVY_HELD: AtomicUsize = AtomicUsize::new(0);
+
+fn heavy_depth() -> usize {
+    std::env::var(HEAVY_DEPTH)
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+/// What a program started inside a heavy task has to know, so that it does not wait for the lock
+/// of its own parent. Its own heavy tasks still go one at a time, on a lock of their level.
+pub fn heavy_child_env() -> Option<(&'static str, String)> {
+    (HEAVY_HELD.load(Ordering::Relaxed) > 0).then(|| (HEAVY_DEPTH, (heavy_depth() + 1).to_string()))
+}
+
+/// The right to build, test or measure something, among all the sessions: several at once when
+/// there is memory for them, and otherwise one at a time and in order (see [`admission`]).
+/// Released by itself if the process ends.
 pub struct HeavyTaskLock {
-    _file: File,
-    pub scope: String,
+    _permit: Permit,
     pub wait_ms: u64,
+    /// It had to wait for memory, not only for a place.
+    pub queued_for_ram: bool,
 }
 
 impl HeavyTaskLock {
-    fn default_lock_path() -> PathBuf {
-        let dir = exo_core::config::ControlPaths::from_env().memory_dir;
-        if fs::create_dir_all(&dir).is_ok() {
-            dir.join(".tca-heavy.lock")
-        } else {
-            std::env::temp_dir().join("tca-heavy.lock")
-        }
+    fn dir(paths: &ControlPaths) -> PathBuf {
+        paths.state_root.join("locks")
     }
 
-    #[cfg(windows)]
-    fn try_open_exclusive(lock_path: &Path) -> std::io::Result<File> {
-        OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .share_mode(0)
-            .open(lock_path)
+    /// Waits at most `limit`. An error means that nothing may be run.
+    pub fn acquire_in(dir: &Path, depth: usize, rules: Rules, limit: Duration) -> Result<Self> {
+        let permit = admission::admit(dir, depth, rules, limit, free_ram_mb, |why| {
+            let secs = why.waited.as_secs();
+            let label = if why.for_ram {
+                format!("En cola: {} MB libres · {secs} s", why.free_mb)
+            } else {
+                format!("En cola: hay otra verificación · {secs} s")
+            };
+            exo_core::task::report(exo_core::task::Phase::Queued, label, None);
+        })?;
+        HEAVY_HELD.fetch_add(1, Ordering::Relaxed);
+        Ok(Self {
+            wait_ms: permit.waited.as_millis() as u64,
+            queued_for_ram: permit.queued_for_ram,
+            _permit: permit,
+        })
     }
 
-    #[cfg(unix)]
-    fn try_open_exclusive(lock_path: &Path) -> std::io::Result<File> {
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(lock_path)?;
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if rc == 0 {
-            Ok(file)
-        } else {
-            Err(std::io::Error::last_os_error())
-        }
+    pub fn acquire(limit: Duration) -> Result<Self> {
+        let paths = ControlPaths::from_env();
+        // A settings file that cannot be read must not leave the computer without its guard.
+        let settings = Settings::load(&paths).unwrap_or_default();
+        let rules = Rules::from_settings(&settings);
+        Self::acquire_in(&Self::dir(&paths), heavy_depth(), rules, limit)
     }
 
-    pub fn acquire_at(lock_path: &Path, timeout_ms: u64) -> Result<Self> {
-        if let Some(parent) = lock_path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let started = Instant::now();
-        loop {
-            match Self::try_open_exclusive(lock_path) {
-                Ok(file) => {
-                    return Ok(Self {
-                        _file: file,
-                        scope: lock_path.to_string_lossy().to_string(),
-                        wait_ms: started.elapsed().as_millis() as u64,
-                    });
-                }
-                Err(err) => {
-                    if started.elapsed().as_millis() as u64 >= timeout_ms {
-                        return Err(ExoError::ResourceExhausted(format!(
-                            "Timed out after {timeout_ms} ms waiting for exclusive HeavyTaskLock ({}): {err}",
-                            lock_path.display()
-                        )));
-                    }
-                    exo_core::task::check()?;
-                    thread::sleep(Duration::from_millis(40));
-                }
-            }
-        }
+    /// The wait of a build or a test run: longer than any of them, so that a queue never ends in
+    /// two at once. `TOTALCONTROLLER_HEAVY_WAIT_MS` changes it.
+    pub fn acquire_patiently() -> Result<Self> {
+        Self::acquire(exo_core::proc::env_deadline(
+            "TOTALCONTROLLER_HEAVY_WAIT_MS",
+            600_000,
+        ))
     }
 
-    pub fn acquire(timeout_ms: u64) -> Result<Self> {
-        let path = Self::default_lock_path();
-        Self::acquire_at(&path, timeout_ms)
+    /// Held while somebody waits for a place: whoever can do its work later leaves its own.
+    pub fn queue() -> PathBuf {
+        admission::queue_file(&Self::dir(&ControlPaths::from_env()), heavy_depth())
     }
 
     pub fn is_currently_free() -> bool {
-        let path = Self::default_lock_path();
-        Self::acquire_at(&path, 0).is_ok()
+        let paths = ControlPaths::from_env();
+        let rules = Rules::from_settings(&Settings::load(&paths).unwrap_or_default());
+        admission::is_quiet(&Self::dir(&paths), heavy_depth(), rules.most)
+    }
+}
+
+impl Drop for HeavyTaskLock {
+    fn drop(&mut self) {
+        HEAVY_HELD.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -233,6 +235,32 @@ pub fn check_ram_admission(min_full_free_mb: u64) -> RamAdmissionStatus {
         ram_pressure,
         mode,
     }
+}
+
+/// Memory left to the rest of the system while something is compiled. With less, a computer of
+/// 8 GB starts to write its memory to the disk and everything on it stops.
+const BUILD_RESERVE_MB: u64 = 500;
+/// What each compiler working at the same time may need (measured on this project).
+const BUILD_MB_PER_JOB: u64 = 400;
+
+/// How many compilers may work at once with the memory that is free now, so that a build is as
+/// fast as this computer allows today and faster by itself with more memory.
+/// `TOTALCONTROLLER_BUILD_JOBS`, or `CARGO_BUILD_JOBS`, decides instead.
+pub fn build_jobs() -> usize {
+    let asked = ["TOTALCONTROLLER_BUILD_JOBS", "CARGO_BUILD_JOBS"]
+        .iter()
+        .find_map(|key| std::env::var(key).ok()?.trim().parse::<usize>().ok())
+        .filter(|n| *n > 0);
+    asked.unwrap_or_else(|| {
+        let cpus = thread::available_parallelism().map_or(2, |n| n.get());
+        jobs_for(check_ram_admission(0).free_ram_mb, cpus)
+    })
+}
+
+/// Same rule as `scripts/cargo.mjs`.
+fn jobs_for(free_ram_mb: u64, cpus: usize) -> usize {
+    let fit = free_ram_mb.saturating_sub(BUILD_RESERVE_MB) / BUILD_MB_PER_JOB;
+    (fit as usize).clamp(1, cpus.max(1))
 }
 
 /// Fast health mode (`include_top_processes = false` runs in ~2 ms for `tca_orient`;
@@ -568,6 +596,43 @@ pub fn get_listening_ports() -> Result<Vec<ListeningPort>> {
 mod tests {
     use super::*;
 
+    const ALONE: Rules = Rules {
+        queue_below_mb: u64::MAX / 4,
+        most: 4,
+    };
+
+    #[test]
+    fn what_a_heavy_task_starts_does_not_wait_for_it() {
+        let dir = std::env::temp_dir().join(format!("tca_heavy_{}", std::process::id()));
+        let take = |depth| HeavyTaskLock::acquire_in(&dir, depth, ALONE, Duration::ZERO);
+        let own = take(0).expect("own");
+        let (key, depth) = heavy_child_env().expect("inside a heavy task");
+        assert_eq!(key, "TOTALCONTROLLER_HEAVY_DEPTH");
+        assert!(depth.parse::<usize>().expect("number") > heavy_depth());
+        // The child has a queue of its own, which is also for one at a time.
+        let first = take(1).expect("child");
+        assert!(take(1).is_err() && take(0).is_err());
+        drop((own, first));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_jobs_grow_with_the_free_memory() {
+        // 8 GB almost full, half free, and the same computer with 24 GB.
+        assert_eq!(jobs_for(400, 12), 1);
+        assert_eq!(jobs_for(870, 12), 1);
+        assert_eq!(jobs_for(1_620, 12), 2);
+        assert_eq!(jobs_for(3_000, 12), 6);
+        assert_eq!(jobs_for(16_000, 12), 12);
+        assert_eq!(jobs_for(16_000, 1), 1);
+        // Whatever is free, what the compilers may take leaves the reserve.
+        for free in (0..16_000).step_by(37) {
+            let jobs = jobs_for(free, 64) as u64;
+            assert!(jobs == 1 || free - jobs * BUILD_MB_PER_JOB >= BUILD_RESERVE_MB);
+        }
+        assert!(build_jobs() >= 1);
+    }
+
     #[test]
     fn health_and_fast_ram_admission_report_metrics() {
         let fast = check_ram_admission(u64::MAX);
@@ -578,20 +643,6 @@ mod tests {
         assert!(health.total_ram_mb > 0);
         assert!(!health.disks.is_empty());
         assert!(health.top_memory_processes.is_empty());
-    }
-
-    #[test]
-    fn heavy_task_lock_enforces_exclusivity_and_releases_on_drop() {
-        let lock_file =
-            std::env::temp_dir().join(format!("exo_heavy_lock_test_{}.lock", std::process::id()));
-        let guard = HeavyTaskLock::acquire_at(&lock_file, 200).expect("acquire lock");
-        // Second attempt while held must time out immediately (`0 ms`)
-        assert!(HeavyTaskLock::acquire_at(&lock_file, 0).is_err());
-        drop(guard);
-        // Once dropped, re-acquisition succeeds immediately
-        let guard2 = HeavyTaskLock::acquire_at(&lock_file, 50).expect("re-acquire lock");
-        drop(guard2);
-        let _ = fs::remove_file(&lock_file);
     }
 
     #[test]

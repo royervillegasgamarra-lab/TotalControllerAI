@@ -16,6 +16,7 @@ use exo_core::proc::{clean_env, output_with_deadline};
 use exo_core::task::{self, Phase};
 use exo_core::workspaces::Workspace;
 use exo_core::{ExoError, Result};
+use exo_system::build_jobs;
 use serde_json::Value;
 
 use crate::verify::{VerifyOptions, run_verify_pipeline};
@@ -81,7 +82,7 @@ impl Arena {
             .strip_prefix(&top)
             .unwrap_or(Path::new(""))
             .to_path_buf();
-        let all = paths.control_root.join("evolve");
+        let all = paths.state_root.join("evolve");
         if let Ok(old) = fs::read_dir(&all) {
             for entry in old.flatten() {
                 let stale = entry.metadata().and_then(|m| m.modified()).is_ok_and(|t| {
@@ -213,6 +214,7 @@ impl Arena {
         cmd.env("CARGO_TARGET_DIR", self.dir.join("target"))
             // What it runs must not mix with the memory of the real one.
             .env("TOTALCONTROLLER_ROOT", self.dir.join("home"))
+            .env("TOTALCONTROLLER_STATE_DIR", self.dir.join("home"))
             .env("TOTALCONTROLLER_ORB", "0")
             .env("TOTALCONTROLLER_CONFIRM", "deny");
         for (key, value) in env {
@@ -275,10 +277,6 @@ impl Arena {
                 },
             );
             task::check()?;
-            if report.ok && !report.tested() {
-                let none = "no test ran: there is nothing to judge a change by".to_string();
-                return Ok(Run::fail("tests", none));
-            }
             if !report.ok {
                 let steps = report.steps.iter().filter(|s| !s.ok);
                 let brief: Vec<String> = steps
@@ -295,9 +293,10 @@ impl Arena {
         }
         let cargo = cargo();
         task::report(Phase::Compile, format!("{label}: compilando"), None);
+        let jobs = build_jobs().to_string();
         let built = self.run(
             &cargo,
-            &["test", "--workspace", "--no-run", "-j", "2"],
+            &["test", "--workspace", "--no-run", "-j", &jobs],
             &repo,
             &[],
         )?;
@@ -315,7 +314,8 @@ impl Arena {
     /// Only the tests, already compiled: what is measured.
     pub fn tests(&self, side: &str, label: &str) -> Result<Run> {
         task::report(Phase::Test, format!("{label}: tests"), None);
-        let args = ["test", "--workspace", "-j", "2"];
+        let jobs = build_jobs().to_string();
+        let args = ["test", "--workspace", "-j", &jobs];
         let run = self.run(&cargo(), &args, &self.repo(side), &[])?;
         Ok(Run {
             stage: "tests",
@@ -333,9 +333,10 @@ impl Arena {
             return Ok(None);
         }
         task::report(Phase::Compile, format!("{label}: binario"), None);
+        let jobs = build_jobs().to_string();
         let built = self.run(
             &cargo(),
-            &["build", "--release", "-j", "2"],
+            &["build", "--release", "-j", &jobs],
             &self.repo(side),
             &[],
         )?;

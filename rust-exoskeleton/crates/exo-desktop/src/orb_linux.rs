@@ -13,15 +13,15 @@ use std::time::{Duration, Instant};
 
 use crate::dpi_win32::VirtualScreen;
 use crate::orb_loop::{self, Desk};
-use crate::orb_state::{MAX_SESSIONS, Slot, now_ms, private_slot};
+use crate::orb_state::{Board, SHM_ABI_VERSION, Slot, now_ms, private_slot};
 pub use crate::orb_x11::Surface;
 use crate::orb_x11::{Display, Text, display};
 use crate::overlay_sdf::ORB_DIM;
 
-/// All zeroes is a valid board with nobody on it.
+/// All zeroes is a valid block with nobody on it.
 #[repr(C)]
-struct Board {
-    slots: [Slot; MAX_SESSIONS],
+struct Shared {
+    board: Board,
     /// Goes up with every piece of news; the one that draws sleeps on it.
     news: AtomicU32,
     /// Whether the Orb may be on the screen.
@@ -62,6 +62,8 @@ fn shared_file(kind: &str) -> Option<File> {
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
         .collect();
+    // A set of its own for whoever wants to be apart from the sessions of the user.
+    let apart = std::env::var("TOTALCONTROLLER_ORB_BOARD").unwrap_or_default();
     OpenOptions::new()
         .read(true)
         .write(true)
@@ -69,19 +71,29 @@ fn shared_file(kind: &str) -> Option<File> {
         .truncate(false)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
-        .open(private_dir()?.join(format!("totalcontrollerai-orb-1{screen}.{kind}")))
+        .open(private_dir()?.join(format!("tca-orb-v{SHM_ABI_VERSION}{screen}{apart}.{kind}")))
         .ok()
 }
 
-fn board() -> Option<&'static Board> {
-    static BOARD: OnceLock<Option<&'static Board>> = OnceLock::new();
-    *BOARD.get_or_init(|| {
+/// Date of the binary of this process: the newest one draws.
+fn build_date() -> u64 {
+    std::env::current_exe()
+        .and_then(|exe| exe.metadata()?.modified())
+        .ok()
+        .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(1, |age| age.as_millis() as u64)
+}
+
+/// The shared memory and the epoch in which this process joined.
+fn shared() -> Option<(&'static Shared, u64)> {
+    static SHARED: OnceLock<Option<(&'static Shared, u64)>> = OnceLock::new();
+    *SHARED.get_or_init(|| {
         let file = shared_file("board")?;
-        let bytes = size_of::<Board>();
+        let bytes = size_of::<Shared>();
         if file.metadata().ok()?.len() < bytes as u64 {
             file.set_len(bytes as u64).ok()?;
         }
-        unsafe {
+        let shared: &'static Shared = unsafe {
             let view = libc::mmap(
                 ptr::null_mut(),
                 bytes,
@@ -90,14 +102,24 @@ fn board() -> Option<&'static Board> {
                 file.as_raw_fd(),
                 0,
             );
+            if view == libc::MAP_FAILED {
+                return None;
+            }
             // The view lives as long as the process, and every field is an atomic for which any
             // value is valid.
-            (view != libc::MAP_FAILED).then(|| &*view.cast::<Board>())
+            &*view.cast::<Shared>()
+        };
+        let before = shared.board.epoch();
+        let joined = shared.board.join(build_date())?;
+        if joined != before {
+            // Whoever draws may be asleep, and has to leave now.
+            shared.tell();
         }
+        Some((shared, joined))
     })
 }
 
-impl Board {
+impl Shared {
     fn tell(&self) {
         self.news.fetch_add(1, Ordering::SeqCst);
         unsafe {
@@ -130,37 +152,23 @@ impl Board {
 
 /// Takes a free slot, or that of a process that no longer exists.
 pub fn claim_slot() -> &'static Slot {
-    let Some(board) = board() else {
-        return private_slot();
-    };
-    let me = std::process::id();
-    for slot in &board.slots {
-        let owner = slot.pid.load(Ordering::Acquire);
-        if (owner == 0 || !process_alive(owner))
-            && slot
-                .pid
-                .compare_exchange(owner, me, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-        {
-            slot.clear();
-            return slot;
-        }
-    }
-    private_slot()
+    shared()
+        .and_then(|(s, _)| s.board.claim(std::process::id(), process_alive))
+        .unwrap_or_else(private_slot)
 }
 
 pub fn wake() {
-    if let Some(board) = board() {
-        board.tell();
+    if let Some((shared, _)) = shared() {
+        shared.tell();
     }
 }
 
 /// The Orb is out of sight until it is dropped.
-pub struct Unseen(&'static Board, u64);
+pub struct Unseen(&'static Shared, u64);
 
 /// An X server cannot leave a window out of a screenshot, so the Orb hides and says when it did.
 pub fn hide_for(at_most_ms: u64) -> Option<Unseen> {
-    let board = board()?;
+    let (board, _) = shared()?;
     let now = now_ms();
     let before = board.hide_until.load(Ordering::SeqCst);
     // Somebody else, or our caller, already has it hidden for long enough.
@@ -193,7 +201,7 @@ impl Drop for Unseen {
 }
 
 struct LinuxDesk {
-    board: &'static Board,
+    shared: &'static Shared,
     display: &'static Display,
     seen: u32,
     monitors: (VirtualScreen, VirtualScreen),
@@ -201,9 +209,9 @@ struct LinuxDesk {
 }
 
 impl LinuxDesk {
-    fn new(board: &'static Board, display: &'static Display) -> Option<Self> {
+    fn new(shared: &'static Shared, display: &'static Display) -> Option<Self> {
         Some(Self {
-            board,
+            shared,
             display,
             seen: 0,
             monitors: display.monitors()?,
@@ -213,20 +221,12 @@ impl LinuxDesk {
 }
 
 impl Desk for LinuxDesk {
-    fn slots(&self) -> &'static [Slot] {
-        &self.board.slots
+    fn board(&self) -> &'static Board {
+        &self.shared.board
     }
 
     fn drop_dead_sessions(&self) {
-        for slot in &self.board.slots {
-            let pid = slot.pid.load(Ordering::Acquire);
-            if pid != 0 && !process_alive(pid) {
-                slot.clear();
-                let _ = slot
-                    .pid
-                    .compare_exchange(pid, 0, Ordering::AcqRel, Ordering::Acquire);
-            }
-        }
+        self.shared.board.drop_dead_sessions(process_alive);
     }
 
     fn screen(&self) -> VirtualScreen {
@@ -246,7 +246,7 @@ impl Desk for LinuxDesk {
 
     fn begin_frame(&mut self) -> bool {
         // Read before the sessions, so that later news ends the wait at once.
-        self.seen = self.board.news.load(Ordering::SeqCst);
+        self.seen = self.shared.news.load(Ordering::SeqCst);
         if self.measured.elapsed() > Duration::from_secs(3) {
             self.measured = Instant::now();
             match self.display.monitors() {
@@ -258,20 +258,20 @@ impl Desk for LinuxDesk {
     }
 
     fn sleep(&mut self) {
-        self.board.listen(self.seen, None);
+        self.shared.listen(self.seen, None);
     }
 
     fn wait(&mut self, ms: u32, for_news: bool) {
         let time = Duration::from_millis(ms.into());
         if for_news {
-            self.board.listen(self.seen, Some(time));
+            self.shared.listen(self.seen, Some(time));
         } else {
             thread::sleep(time);
         }
     }
 
     fn is_being_captured(&self) -> bool {
-        self.board.hide_until.load(Ordering::SeqCst) > now_ms()
+        self.shared.hide_until.load(Ordering::SeqCst) > now_ms()
     }
 
     fn set_shown(&mut self, shown: bool) {
@@ -279,7 +279,7 @@ impl Desk for LinuxDesk {
             // Hidden means that the server has done it, not that it was asked to.
             self.display.sync();
         }
-        self.board.shown.store(shown.into(), Ordering::SeqCst);
+        self.shared.shown.store(shown.into(), Ordering::SeqCst);
     }
 }
 
@@ -294,7 +294,7 @@ pub fn start(shutdown: &'static AtomicBool) {
 }
 
 fn draw(shutdown: &AtomicBool) -> Option<()> {
-    let board = board()?;
+    let (shared, joined) = shared()?;
     let display = display()?;
     // The system frees it when the process ends, however that happens.
     let host = shared_file("host")?;
@@ -303,13 +303,15 @@ fn draw(shutdown: &AtomicBool) -> Option<()> {
             return None;
         }
     }
-    if !shutdown.load(Ordering::Acquire) {
+    // One that waited while a newer binary came does not get to draw.
+    let is_ours = shared.board.epoch() == joined;
+    if is_ours && !shutdown.load(Ordering::Acquire) {
         let dim = ORB_DIM as i32;
         let orb = Surface::new("tca-orb", "TotalControllerAI Orb", dim, dim)?;
-        let mut desk = LinuxDesk::new(board, display)?;
-        orb_loop::run(&mut desk, orb, Text::label(), shutdown);
+        let mut desk = LinuxDesk::new(shared, display)?;
+        orb_loop::run(&mut desk, orb, Text::label(), joined, shutdown);
         display.sync();
-        board.shown.store(0, Ordering::SeqCst);
+        shared.shown.store(0, Ordering::SeqCst);
     }
     Some(())
 }

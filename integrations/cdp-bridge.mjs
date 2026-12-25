@@ -153,15 +153,17 @@ function isUnreachableError(err) {
 
 async function listTabsWithAutoLaunch(req, fallbackUrl = "about:blank") {
   try {
-    return { tabs: await listTabs(req.port), autoLaunched: false };
+    return { tabs: await listTabs(req.port), autoLaunched: false, running: true };
   } catch (err) {
     if (!isUnreachableError(err)) throw err;
+    // Whoever calls decides (`may_launch` in browser.rs); without a clear yes, nothing is opened.
+    if (req.autoLaunch !== true) return { tabs: [], autoLaunched: false, running: false };
     const headless =
       typeof req.headless === "boolean"
         ? req.headless
         : process.platform !== "win32" && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY;
     const { tabs } = await launchIsolatedBrowser(req.port, fallbackUrl, headless);
-    return { tabs: tabs.length > 0 ? tabs : await listTabs(req.port), autoLaunched: true };
+    return { tabs: tabs.length > 0 ? tabs : await listTabs(req.port), autoLaunched: true, running: true };
   }
 }
 
@@ -326,10 +328,12 @@ async function pageOf(tab) {
 }
 
 async function resolveTab(req, fallbackUrl = "about:blank") {
-  const tabs =
-    req.op === "close"
-      ? await listTabs(req.port)
-      : (await listTabsWithAutoLaunch(req, fallbackUrl)).tabs;
+  const { tabs, running } = await listTabsWithAutoLaunch(req, fallbackUrl);
+  if (!running) {
+    throw new Error(
+      `No browser is open on port ${req.port}. Open one with op='launch', or repeat with autoLaunch: true.`
+    );
+  }
   if (tabs.length === 0) {
     throw new Error(`No open CDP page tabs found on port ${req.port}. Run op='launch' first.`);
   }
@@ -425,8 +429,8 @@ const OPS = {
   },
 
   async tabs(req) {
-    const { tabs, autoLaunched } = await listTabsWithAutoLaunch(req);
-    return { port: req.port, autoLaunched, count: tabs.length, tabs: shown(tabs) };
+    const { tabs, autoLaunched, running } = await listTabsWithAutoLaunch(req);
+    return { port: req.port, running, autoLaunched, count: tabs.length, tabs: shown(tabs) };
   },
 
   async navigate(req, page) {

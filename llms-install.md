@@ -62,7 +62,7 @@ C:\TotalControllerAI\bin\totalcontrollerai.exe orient
 ~/.local/bin/totalcontrollerai orient
 ```
 
-Expected: JSON output with `"engine": "totalcontrollerai/4.0.0"`, exit code `0`.
+Expected: JSON output with `"engine": "totalcontrollerai/5.0.0"`, exit code `0`.
 
 ## Optional Live Vision & CDP Helpers Included
 - **Fast 1-Frame Live Vision Worker:** `node integrations/fast-vision-loop.mjs --goal "..." --mode drive` (uses fast 768px JPEG + `dHash` change gating + `sweep-capture` 2×2 viewport orbit).

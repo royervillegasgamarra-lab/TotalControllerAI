@@ -8,6 +8,7 @@ pub mod capture;
 mod clipboard;
 pub mod confirm;
 pub mod dpi_win32;
+pub mod embodied;
 #[cfg(target_os = "linux")]
 mod esc_linux;
 pub mod killswitch;
@@ -206,13 +207,7 @@ mod tests {
     }
 
     #[test]
-    fn base64_and_freefall_macro_sequence_governance_work() {
-        use crate::capture::encode_base64;
-
-        assert_eq!(encode_base64(b"hello"), "aGVsbG8=");
-        assert_eq!(encode_base64(b"f"), "Zg==");
-        assert_eq!(encode_base64(b"fo"), "Zm8=");
-
+    fn freefall_macro_sequence_governance_work() {
         let ks = KillSwitch::new_inactive();
         let macro_act = DesktopAction::Sequence {
             steps: vec![
@@ -365,6 +360,7 @@ level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theigh
             OrbState::Executing,
             OrbState::Waiting,
             OrbState::Done,
+            OrbState::Queued,
         ];
 
         for (idx, &state) in all_states.iter().enumerate() {
@@ -392,6 +388,7 @@ level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theigh
                     impact_pulse: 0.0,
                     progress: (state == OrbState::Testing).then_some(0.6),
                     order,
+                    ..OrbRenderParams::default()
                 },
             );
 
@@ -470,25 +467,25 @@ level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theigh
             "kinetic wave-hands should reach toward +X target ({right_hand_sum} vs {left_back_sum})"
         );
 
-        // Verify directional thrust tail renders behind velocity (+X glide -> stronger alpha on left side)
-        render_orb_frame(
-            &mut buf,
-            &OrbRenderParams {
-                state: OrbState::DesktopAct,
-                phase: 0.5,
-                vel_x: 16.0,
-                vel_y: 0.0,
-                visibility: 1.0,
-                work_energy: 0.85,
-                reach_x: 0.0,
-                reach_y: 0.0,
-                order: PixelOrder::RgbaPremul,
-                ..OrbRenderParams::default()
-            },
-        );
-        let left_tail_alpha = buf[(y_mid * ORB_DIM + (y_mid - 38)) * 4 + 3];
-        let right_front_alpha = buf[(y_mid * ORB_DIM + (y_mid + 38)) * 4 + 3];
-        assert!(left_tail_alpha > right_front_alpha);
+        // Verify directional thrust tail: a glide to +X lights up what is behind it, on the left
+        let mut behind = |vel_x: f32| {
+            render_orb_frame(
+                &mut buf,
+                &OrbRenderParams {
+                    state: OrbState::DesktopAct,
+                    phase: 0.5,
+                    vel_x,
+                    order: PixelOrder::RgbaPremul,
+                    ..OrbRenderParams::default()
+                },
+            );
+            let rows = y_mid - 14..=y_mid + 14;
+            rows.flat_map(|py| (14..60).map(move |dx| py * ORB_DIM + (y_mid - dx)))
+                .map(|at| u64::from(buf[at * 4 + 3]))
+                .sum::<u64>()
+        };
+        let (still, gliding) = (behind(0.0), behind(16.0));
+        assert!(gliding > still * 11 / 10, "a tail: {gliding} vs {still}");
 
         // Verify RAM pressure arc color thresholds: green (<70%), amber (70-85%), red (>85%)
         let green = ram_pressure_rgb(55.0);

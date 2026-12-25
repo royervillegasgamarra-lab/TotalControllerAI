@@ -3,12 +3,14 @@
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::thread;
 
-use crate::dpi_win32::{VirtualScreen, primary_monitor_bounds, virtual_screen_bounds};
+use crate::dpi_win32::{
+    VirtualScreen, init_dpi_awareness, primary_monitor_bounds, virtual_screen_bounds,
+};
 use crate::orb_loop::{self, Canvas, Desk, Label, Line, TextCanvas, label_size};
-use crate::orb_state::{MAX_SESSIONS, Slot, private_slot};
+use crate::orb_state::{Board, Slot, private_slot};
 use crate::overlay_sdf::ORB_DIM;
 
 #[repr(C)]
@@ -130,6 +132,7 @@ unsafe extern "system" {
     fn GetDC(hwnd: *mut c_void) -> *mut c_void;
     fn ReleaseDC(hwnd: *mut c_void, hdc: *mut c_void) -> i32;
     fn GetDpiForSystem() -> u32;
+    fn GetCursorPos(at: *mut Point) -> i32;
     fn SystemParametersInfoW(action: u32, param: u32, value: *mut c_void, ini: u32) -> i32;
     fn MsgWaitForMultipleObjects(
         count: u32,
@@ -207,6 +210,8 @@ unsafe extern "system" {
     fn WaitForSingleObject(handle: *mut c_void, timeout_ms: u32) -> u32;
     fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
     fn CloseHandle(handle: *mut c_void) -> i32;
+    fn GetCurrentProcess() -> *mut c_void;
+    fn SetProcessWorkingSetSize(process: *mut c_void, least: usize, most: usize) -> i32;
     fn GetLastError() -> u32;
 }
 
@@ -233,44 +238,72 @@ fn process_alive(pid: u32) -> bool {
 // Shared memory
 // ---------------------------------------------------------------------------------------------
 
-/// The slots of every session and the signal that wakes the one that draws.
-struct Board {
-    slots: &'static [Slot; MAX_SESSIONS],
+/// They begin with the name of this product and end with the version of the shared block.
+const SHM_NAME: &str = "Local\\TCA_Orb_v2";
+const WAKE_NAME: &str = "Local\\TCA_OrbWake_v2";
+const HOST_NAME: &str = "Local\\TCA_OrbHost_v2";
+
+/// Name of a shared object. `TOTALCONTROLLER_ORB_BOARD` gives a set of its own to whoever wants to be
+/// apart from the sessions of the user, such as a test.
+fn shared_name(base: &str) -> Vec<u16> {
+    match std::env::var("TOTALCONTROLLER_ORB_BOARD") {
+        Ok(apart) if !apart.is_empty() => wide(&format!("{base}.{apart}")),
+        _ => wide(base),
+    }
+}
+
+/// The memory of every session, the signal that wakes the one that draws and the epoch in which
+/// this process joined.
+struct Shared {
+    board: &'static Board,
     wake: usize,
+    joined: u64,
+}
+
+/// Date of the binary of this process: the newest one draws.
+fn build_date() -> u64 {
+    std::env::current_exe()
+        .and_then(|exe| exe.metadata()?.modified())
+        .ok()
+        .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(1, |age| age.as_millis() as u64)
 }
 
 /// Shared by the sessions of this user on this desktop. `None` if the system refuses.
-fn board() -> Option<&'static Board> {
-    static BOARD: OnceLock<Option<Board>> = OnceLock::new();
-    BOARD
+fn shared() -> Option<&'static Shared> {
+    static SHARED: OnceLock<Option<Shared>> = OnceLock::new();
+    SHARED
         .get_or_init(|| unsafe {
-            let bytes = std::mem::size_of::<[Slot; MAX_SESSIONS]>();
+            let bytes = std::mem::size_of::<Board>();
             let mapping = CreateFileMappingW(
                 usize::MAX as *mut c_void,
                 ptr::null(),
                 PAGE_READWRITE,
                 0,
                 bytes as u32,
-                wide("Local\\TotalControllerAI_Orb_1").as_ptr(),
+                shared_name(SHM_NAME).as_ptr(),
             );
             if mapping.is_null() {
                 return None;
             }
             let view = MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, bytes);
-            let wake = CreateEventW(
-                ptr::null(),
-                0,
-                0,
-                wide("Local\\TotalControllerAI_OrbWake").as_ptr(),
-            );
+            let wake = CreateEventW(ptr::null(), 0, 0, shared_name(WAKE_NAME).as_ptr());
             if view.is_null() || wake.is_null() {
                 return None;
             }
-            Some(Board {
-                // The view lives as long as the process, and every field is an atomic for which
-                // any value is valid.
-                slots: &*(view as *const [Slot; MAX_SESSIONS]),
+            // The view lives as long as the process, and every field is an atomic for which any
+            // value is valid.
+            let board = &*(view as *const Board);
+            let before = board.epoch();
+            let joined = board.join(build_date())?;
+            if joined != before {
+                // Whoever draws may be asleep, and has to leave now.
+                SetEvent(wake);
+            }
+            Some(Shared {
+                board,
                 wake: wake as usize,
+                joined,
             })
         })
         .as_ref()
@@ -278,41 +311,15 @@ fn board() -> Option<&'static Board> {
 
 /// Takes a free slot, or that of a process that no longer exists.
 pub fn claim_slot() -> &'static Slot {
-    let Some(board) = board() else {
-        return private_slot();
-    };
-    let me = std::process::id();
-    for slot in board.slots {
-        let owner = slot.pid.load(Ordering::Acquire);
-        if (owner == 0 || !process_alive(owner))
-            && slot
-                .pid
-                .compare_exchange(owner, me, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-        {
-            slot.clear();
-            return slot;
-        }
-    }
-    private_slot()
+    shared()
+        .and_then(|s| s.board.claim(std::process::id(), process_alive))
+        .unwrap_or_else(private_slot)
 }
 
 pub fn wake() {
-    if let Some(board) = board() {
+    if let Some(shared) = shared() {
         unsafe {
-            SetEvent(board.wake as *mut c_void);
-        }
-    }
-}
-
-fn drop_dead_sessions(board: &Board) {
-    for slot in board.slots {
-        let pid = slot.pid.load(Ordering::Acquire);
-        if pid != 0 && !process_alive(pid) {
-            slot.clear();
-            let _ = slot
-                .pid
-                .compare_exchange(pid, 0, Ordering::AcqRel, Ordering::Acquire);
+            SetEvent(shared.wake as *mut c_void);
         }
     }
 }
@@ -509,6 +516,8 @@ struct Text {
 
 impl Text {
     fn new() -> Option<Label<Self>> {
+        // Until the process says that it knows about densities, Windows answers 100 %.
+        init_dpi_awareness();
         unsafe {
             let scale = GetDpiForSystem().max(96) as f32 / 96.0;
             let (width, height) = label_size(scale);
@@ -601,15 +610,28 @@ impl Drop for Text {
     }
 }
 
-struct WindowsDesk(&'static Board);
+struct WindowsDesk(&'static Shared);
 
 impl Desk for WindowsDesk {
-    fn slots(&self) -> &'static [Slot] {
-        self.0.slots
+    fn board(&self) -> &'static Board {
+        self.0.board
     }
 
     fn drop_dead_sessions(&self) {
-        drop_dead_sessions(self.0);
+        self.0.board.drop_dead_sessions(process_alive);
+    }
+
+    fn pointer(&self) -> Option<(i32, i32)> {
+        let mut at = Point { x: 0, y: 0 };
+        (unsafe { GetCursorPos(&raw mut at) } != 0).then_some((at.x, at.y))
+    }
+
+    fn give_back_memory(&mut self) {
+        unsafe {
+            // What drawing needed goes back to the system; what is still used returns by itself,
+            // without touching the disk.
+            SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+        }
     }
 
     fn screen(&self) -> VirtualScreen {
@@ -660,23 +682,22 @@ pub fn start(shutdown: &'static AtomicBool) {
         let _ = thread::Builder::new()
             .name("tca-orb".to_string())
             .spawn(move || unsafe {
-                let Some(board) = board() else {
+                let Some(shared) = shared() else {
                     return;
                 };
-                let host = CreateMutexW(
-                    ptr::null(),
-                    0,
-                    wide("Local\\TotalControllerAI_OrbHost").as_ptr(),
-                );
+                let host = CreateMutexW(ptr::null(), 0, shared_name(HOST_NAME).as_ptr());
                 if host.is_null() {
                     return;
                 }
                 WaitForSingleObject(host, INFINITE);
-                if !shutdown.load(Ordering::Acquire) {
+                // One that waited while a newer binary came does not get to draw.
+                let is_ours = shared.board.epoch() == shared.joined;
+                if is_ours && !shutdown.load(std::sync::atomic::Ordering::Acquire) {
                     let dim = ORB_DIM as i32;
                     if let Some(orb) = Surface::new("TCA_OrbWnd", "TotalControllerAI Orb", dim, dim)
                     {
-                        orb_loop::run(&mut WindowsDesk(board), orb, Text::new(), shutdown);
+                        let mut desk = WindowsDesk(shared);
+                        orb_loop::run(&mut desk, orb, Text::new(), shared.joined, shutdown);
                     }
                 }
                 ReleaseMutex(host);
@@ -687,6 +708,15 @@ pub fn start(shutdown: &'static AtomicBool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::orb_state::SHM_ABI_VERSION;
+
+    #[test]
+    fn shared_names_say_the_product_and_the_version() {
+        for name in [SHM_NAME, WAKE_NAME, HOST_NAME] {
+            assert!(name.starts_with("Local\\TCA_"), "{name}");
+            assert!(name.ends_with(&format!("_v{SHM_ABI_VERSION}")), "{name}");
+        }
+    }
 
     #[test]
     fn a_slot_of_a_dead_process_is_reused() {

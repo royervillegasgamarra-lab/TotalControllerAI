@@ -15,7 +15,7 @@ use crate::parser::{
     is_supported_rust, resolve_target_path, walk_code_files,
 };
 
-const AST_DISK_CACHE_VERSION: u32 = 5;
+const AST_DISK_CACHE_VERSION: u32 = 6;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -311,6 +311,24 @@ fn normalize_lexical(path: &Path) -> PathBuf {
     out
 }
 
+/// `src` of the package that a file belongs to, when `name` is that package: its tests, examples
+/// and programs use its library like any other crate.
+fn own_library(from: &Path, repo: &Path, name: &str) -> Option<PathBuf> {
+    let package = from
+        .ancestors()
+        .skip(1)
+        .take_while(|d| d.starts_with(repo))
+        .find(|d| d.join("Cargo.toml").is_file())?;
+    let manifest = fs::read_to_string(package.join("Cargo.toml")).ok()?;
+    let is_own = manifest.lines().any(|line| {
+        line.split_once('=').is_some_and(|(key, value)| {
+            key.trim() == "name" && value.trim().trim_matches('"').replace('-', "_") == name
+        })
+    });
+    let src = package.join("src");
+    (is_own && src.join("lib.rs").is_file()).then_some(src)
+}
+
 fn resolve_import_to_rel(
     repo: &Path,
     from_abs: &Path,
@@ -467,6 +485,15 @@ fn resolve_import_to_rel(
             {
                 let kebab = crate_ident.replace('_', "-");
                 let snake = crate_ident.replace('-', "_");
+                if let Some(src) = own_library(from_abs, repo, &snake) {
+                    let named = [
+                        src.join(format!("{sub_mod}.rs")),
+                        src.join(sub_mod).join("mod.rs"),
+                        src.join("lib.rs"),
+                    ];
+                    let found = named.iter().find(|c| c.is_file() && *c != from_abs)?;
+                    return Some(normalize_rel_path(found.strip_prefix(repo).ok()?));
+                }
                 let mut cur = from_abs.parent();
                 while let Some(d) = cur {
                     let crates_dir = d.join("crates");

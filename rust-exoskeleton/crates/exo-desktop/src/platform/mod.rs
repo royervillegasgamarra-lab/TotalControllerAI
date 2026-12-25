@@ -47,7 +47,13 @@ pub trait PlatformBackend: Send + Sync {
         paths: &ControlPaths,
         opts: &CaptureOptions<'_>,
     ) -> Result<CaptureReport>;
-    fn run_ocr(&self, window_title: Option<&str>, limit: usize) -> Result<OcrObserveReport>;
+    /// `lang`: `es`, `en`, `es,en`...; without it, the backend chooses.
+    fn run_ocr(
+        &self,
+        window_title: Option<&str>,
+        lang: Option<&str>,
+        limit: usize,
+    ) -> Result<OcrObserveReport>;
     fn poll_killswitch(&self, kill_switch: &KillSwitch) -> bool;
     fn play_wav_bytes(&self, wav_bytes: &'static [u8]);
 }

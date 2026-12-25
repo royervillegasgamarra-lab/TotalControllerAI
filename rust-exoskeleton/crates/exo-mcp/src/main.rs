@@ -1,6 +1,7 @@
 mod batch;
 mod calls;
 mod catalog;
+mod desk;
 mod gate;
 mod lanes;
 mod loop_tool;
@@ -14,6 +15,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use catalog::export_agent_schemas;
+use exo_code::context_pack;
 use exo_code::edit_tx::{
     EditOptions, FileEditOp, apply_edits, apply_transactional_edits_with_governance,
 };
@@ -36,14 +38,15 @@ use exo_code::tools::{
 use exo_code::verify::{VerifyOptions, VerifyProfile, run_verify_pipeline};
 use exo_core::ExoError;
 use exo_core::checkpoint::{
-    create_checkpoint, list_checkpoints, load_checkpoint_manifest, restore_checkpoint,
+    create_checkpoint, list_checkpoints, list_checkpoints_of, load_checkpoint_manifest,
+    restore_checkpoint,
 };
 use exo_core::config::{ControlPaths, ExternalToolInventory, discover_external_tools};
 use exo_core::git_info::{RepoGitSnapshot, inspect_git_repo};
 use exo_core::governance::{DEFAULT_LLM_BUDGET_BYTES, PolicyTier, enforce_json_budget};
 use exo_core::memory::{
-    GraphEdge, Lesson, add_lesson, compact_memory, list_lessons, load_graph, query_knowledge_graph,
-    search_lessons, upsert_graph_knowledge,
+    GraphEdge, Lesson, add_lesson, compact_memory, is_for, list_lessons, load_graph,
+    query_knowledge_graph, search_lessons, upsert_graph_knowledge,
 };
 use exo_core::policy::{authorize, canonical_tool_name};
 use exo_core::privacy::check_path_privacy;
@@ -52,14 +55,17 @@ use exo_core::risk::{Level, Risk, mark_outside, of_label};
 use exo_core::telemetry::{SixClockEvent, read_recent_telemetry, record_six_clock};
 use exo_core::trajectories::{CompiledMacro, load_compiled_macros};
 use exo_core::workspaces::{
-    Workspace, list_workspaces, register_workspace, resolve_workspace, scan_for_projects,
+    Workspace, list_workspaces, project_key, register_workspace, resolve_workspace,
+    scan_for_projects,
 };
 use exo_desktop::actions::{DesktopAction, DesktopMode, dispatch_action_with_governance};
 use exo_desktop::browser::run_browser;
 use exo_desktop::capture::{CaptureOptions, capture_screen_with_options, parse_roi_csv};
 use exo_desktop::dpi_win32::{list_monitors, list_windows};
 use exo_desktop::killswitch::KillSwitch;
-use exo_desktop::ocr::observe_screen_ocr;
+use exo_desktop::ocr::{
+    MAX_OCR_LINES, OcrObserveReport, compact_lines, last_ocr, observe_screen_ocr,
+};
 use exo_desktop::overlay::{OrbState, orb_begin_work};
 use exo_desktop::uia::{UiaObserveReport, compare_uia, inspect_window_uia};
 use exo_system::files::{self, FileOp};
@@ -493,20 +499,25 @@ fn run_orient(paths: &ControlPaths, ws_arg: Option<&str>, full: bool) -> exo_cor
             Vec::new()
         };
     let core_lessons = list_lessons(paths, Some(&workspace.id))?;
+    let own = project_key(repo_path);
     let recovery_hints: Vec<GraphEdge> = load_graph(paths)
         .map(|g| {
             g.edges
                 .into_iter()
                 .rev()
                 .filter(|e| e.relation.eq_ignore_ascii_case("recovered_by"))
+                .filter(|e| is_for(e.project.as_deref(), Some(&own)))
                 .take(5)
                 .collect()
         })
         .unwrap_or_default();
     let compiled_macros: Vec<CompiledMacro> = load_compiled_macros(paths)
-        .map(|m| m.into_iter().take(5).collect())
+        .map(|m| {
+            let own = m.into_iter().filter(|m| m.ws.eq_ignore_ascii_case(&own));
+            own.take(5).collect()
+        })
         .unwrap_or_default();
-    let checkpoints_count = list_checkpoints(paths)?.len();
+    let checkpoints_count = list_checkpoints_of(paths, repo_path)?.len();
     let external_tools = discover_external_tools();
     let observe_ms = started.elapsed().as_millis() as u64;
 
@@ -557,6 +568,19 @@ fn run_batch(paths: &ControlPaths, ws: &Workspace, args: &Value) -> exo_core::Re
     }));
     record_six_clock(paths, &ev);
     Ok(out)
+}
+
+/// The project of a call to the memory, as the graph and as the lessons call it. Nothing when the
+/// call is of no project, or `allProjects` asks for everything.
+fn asking_project(
+    paths: &ControlPaths,
+    args: &Value,
+) -> exo_core::Result<Option<(String, String)>> {
+    let Some(ws) = args["ws"].as_str().filter(|_| args["allProjects"] != true) else {
+        return Ok(None);
+    };
+    let ws = resolve_workspace(paths, Some(ws))?;
+    Ok(Some((project_key(Path::new(&ws.path)), ws.id)))
 }
 
 /// Text of search results in one reply.
@@ -661,10 +685,20 @@ fn ensure_writable(
 ) -> exo_core::Result<()> {
     ws.policy_tier.ensure_mutable(&ws.id, what, false)?;
     let real = |p: &Path| {
-        let found = p.ancestors().find_map(|a| std::fs::canonicalize(a).ok());
+        // What is not there yet, by its own name: its folder is another thing.
+        let found = p.ancestors().find_map(|a| {
+            let known = std::fs::canonicalize(a).ok()?;
+            let rest = p.strip_prefix(a).ok()?;
+            Some(if rest.as_os_str().is_empty() {
+                known
+            } else {
+                known.join(rest)
+            })
+        });
         found.unwrap_or_else(|| p.to_path_buf())
     };
-    let path = real(path);
+    // Without `..`, which would hide where a new file goes.
+    let path = real(&std::path::absolute(path)?);
     for other in list_workspaces(paths)? {
         if path.starts_with(real(Path::new(&other.workspace.path))) {
             other
@@ -674,6 +708,33 @@ fn ensure_writable(
         }
     }
     Ok(())
+}
+
+/// What a reading of the screen takes, with everything.
+const OCR_ANSWER_BYTES: usize = 2_500;
+
+/// The text on the screen, one line for each: `#o1 "text" @x,y`. As many as fit in
+/// `OCR_ANSWER_BYTES`, or as many as asked with `limit`, and where to go on from.
+fn ocr_answer(rep: &OcrObserveReport, offset: usize, limit: Option<usize>) -> Value {
+    let mut out = json!({
+        "source": rep.source,
+        "language": rep.language,
+        "lines": rep.total_lines,
+        "observeMs": rep.observe_ms,
+    });
+    if !rep.missing.is_empty() {
+        out["missing"] = json!(rep.missing);
+    }
+    // Room for `nextOffset` and for what the server adds.
+    let room = OCR_ANSWER_BYTES.saturating_sub(out.to_string().len() + 120);
+    let room = if limit.is_some() { usize::MAX } else { room };
+    let max = limit.unwrap_or(MAX_OCR_LINES);
+    let (text, _, next) = compact_lines(&rep.targets, offset, max, room);
+    if let Some(next) = next {
+        out["nextOffset"] = json!(next);
+    }
+    out["__exoText"] = json!(text);
+    out
 }
 
 fn uia_answer(rep: &UiaObserveReport, args: &Value) -> exo_core::Result<Value> {
@@ -793,7 +854,8 @@ fn run_tool(paths: &ControlPaths, tool_name: &str, args: &Value) -> exo_core::Re
                     end_line: only.symbol.end_line,
                     ..ReadSpec::default()
                 };
-                out["__exoText"] = json!(read_many(Path::new(&ws.path), &[spec]).0);
+                out["__exoText"] =
+                    json!(read_many(Path::new(&ws.path), Some(&paths.versions_dir()), &[spec]).0);
             }
             Ok(out)
         }
@@ -820,7 +882,7 @@ fn run_tool(paths: &ControlPaths, tool_name: &str, args: &Value) -> exo_core::Re
                         // Alone, a failure is the failure of the call.
                         load_text(repo, &only.target)?;
                     }
-                    let (text, failed) = read_many(repo, &specs);
+                    let (text, failed) = read_many(repo, Some(&paths.versions_dir()), &specs);
                     let ms = t0.elapsed().as_millis() as u64;
                     let mut ev = SixClockEvent::now("tca_code_map");
                     ev.observe_ms = Some(ms);
@@ -891,6 +953,31 @@ fn run_tool(paths: &ControlPaths, tool_name: &str, args: &Value) -> exo_core::Re
             }
         }
 
+        "tca_context_pack" => {
+            let ws = resolve_workspace(paths, ws_arg)?;
+            let t0 = Instant::now();
+            let given = |key: &str| args[key].as_str().map(str::to_string);
+            let request = context_pack::Request {
+                since: given("since"),
+                files: json_str_vec(args.get("files")),
+                about: given("about").unwrap_or_default(),
+                max_bytes: args["maxBytes"].as_u64().map(|n| n as usize),
+            };
+            let pack = context_pack::build(paths, Path::new(&ws.path), &request)?;
+            let ms = t0.elapsed().as_millis() as u64;
+            let mut ev = SixClockEvent::now("tca_context_pack");
+            ev.observe_ms = Some(ms);
+            record_six_clock(paths, &ev);
+            let mut out = json!({ "observeMs": ms });
+            if let Some(rest) = pack.rest
+                && let Ok(id) = exo_core::results::store_result(paths, &rest)
+            {
+                out["wholeDiff"] = json!(id);
+            }
+            out["__exoText"] = json!(pack.text);
+            Ok(out)
+        }
+
         "tca_code_search" => {
             let ws = resolve_workspace(paths, ws_arg)?;
             let pattern = args.get("pattern").and_then(Value::as_str).unwrap_or("");
@@ -931,7 +1018,7 @@ fn run_tool(paths: &ControlPaths, tool_name: &str, args: &Value) -> exo_core::Re
             let cbm_tool = args.get("tool").and_then(Value::as_str).unwrap_or("");
             let cbm_args = args.get("args");
             let t0 = Instant::now();
-            let res = query_codebase_memory(&ws, cbm_tool, cbm_args)?;
+            let res = query_codebase_memory(&ws, Some(&paths.ast_cache_dir), cbm_tool, cbm_args)?;
             let ms = t0.elapsed().as_millis() as u64;
             let mut ev = SixClockEvent::now("tca_code_cbm_query");
             ev.observe_ms = Some(ms);
@@ -1015,6 +1102,7 @@ fn run_tool(paths: &ControlPaths, tool_name: &str, args: &Value) -> exo_core::Re
                     .and_then(Value::as_u64)
                     .map(|v| v as usize),
                 all_tests: args["allTests"].as_bool().unwrap_or(false),
+                tests_requested: args["autoTests"].as_bool().unwrap_or(false),
                 ..VerifyOptions::default()
             };
             if opts.fix {
@@ -1223,7 +1311,16 @@ fn run_tool(paths: &ControlPaths, tool_name: &str, args: &Value) -> exo_core::Re
                         &files,
                     )?)?)
                 }
-                "list" => Ok(serde_json::to_value(list_checkpoints(paths)?)?),
+                "list" if args["allProjects"].as_bool() == Some(true) => {
+                    Ok(serde_json::to_value(list_checkpoints(paths)?)?)
+                }
+                "list" => {
+                    let ws = resolve_workspace(paths, ws_arg)?;
+                    Ok(serde_json::to_value(list_checkpoints_of(
+                        paths,
+                        Path::new(&ws.path),
+                    )?)?)
+                }
                 "restore" => {
                     let id = args.get("id").and_then(Value::as_str).unwrap_or("");
                     restore_checkpoint_governed(paths, id)
@@ -1307,17 +1404,27 @@ fn run_tool(paths: &ControlPaths, tool_name: &str, args: &Value) -> exo_core::Re
                     Ok(out)
                 }
                 "ocr" => {
-                    let limit = args
-                        .get("limit")
-                        .and_then(Value::as_u64)
-                        .map(|v| v as usize)
-                        .unwrap_or(80);
-                    let rep = observe_screen_ocr(title, limit)?;
+                    let limit = args["limit"].as_u64().map(|v| v as usize);
+                    let offset = args["offset"].as_u64().unwrap_or(0) as usize;
+                    let full = wants_full(args);
+                    let max = if full {
+                        limit.unwrap_or(80)
+                    } else {
+                        MAX_OCR_LINES
+                    };
+                    // The rest of a reading comes from that reading: its references are the same.
+                    let rep = match last_ocr(title).filter(|_| offset > 0 && !full) {
+                        Some(rep) => rep,
+                        None => observe_screen_ocr(title, args["lang"].as_str(), max)?,
+                    };
                     mark_outside("la pantalla");
                     let mut ev = SixClockEvent::now("tca_screen_observe.ocr");
                     ev.observe_ms = Some(rep.observe_ms);
                     record_six_clock(paths, &ev);
-                    Ok(serde_json::to_value(rep)?)
+                    if full {
+                        return Ok(serde_json::to_value(rep)?);
+                    }
+                    Ok(ocr_answer(&rep, offset, limit))
                 }
                 _ => {
                     let limit = args
@@ -1584,18 +1691,26 @@ fn run_tool(paths: &ControlPaths, tool_name: &str, args: &Value) -> exo_core::Re
                     Ok(json!({ "ok": true, "total": list.len(), "episodes": &list[from..] }))
                 }
                 "memory-list" => {
-                    let scope = args.get("scope").and_then(Value::as_str);
+                    let asks = asking_project(paths, args)?;
+                    let scope = args["scope"]
+                        .as_str()
+                        .or(asks.as_ref().map(|a| a.1.as_str()));
                     Ok(serde_json::to_value(list_lessons(paths, scope)?)?)
                 }
                 "memory-search" => {
                     let q = args.get("query").and_then(Value::as_str).unwrap_or("");
-                    Ok(serde_json::to_value(search_lessons(paths, q)?)?)
+                    let asks = asking_project(paths, args)?;
+                    let scope = args["scope"]
+                        .as_str()
+                        .or(asks.as_ref().map(|a| a.1.as_str()));
+                    Ok(serde_json::to_value(search_lessons(paths, scope, q)?)?)
                 }
                 "memory-add" => {
                     let id = args.get("id").and_then(Value::as_str).unwrap_or("");
-                    let scope = args
-                        .get("scope")
-                        .and_then(Value::as_str)
+                    let asks = asking_project(paths, args)?;
+                    let scope = args["scope"]
+                        .as_str()
+                        .or(asks.as_ref().map(|a| a.1.as_str()))
                         .unwrap_or("global");
                     let category = args
                         .get("category")
@@ -1634,14 +1749,21 @@ fn run_tool(paths: &ControlPaths, tool_name: &str, args: &Value) -> exo_core::Re
                         (Some(r), Some(t)) => Some((r, t, None)),
                         _ => None,
                     };
+                    let asks = asking_project(paths, args)?;
+                    let project = asks
+                        .as_ref()
+                        .filter(|_| args["scope"] != "global")
+                        .map(|a| a.0.as_str());
                     Ok(serde_json::to_value(upsert_graph_knowledge(
-                        paths, id, kind, summary, &tags, edge,
+                        paths, project, id, kind, summary, &tags, edge,
                     )?)?)
                 }
                 "graph-query" => {
                     let q = args.get("query").and_then(Value::as_str).unwrap_or("");
+                    let asks = asking_project(paths, args)?;
+                    let asks = asks.as_ref().map(|a| (a.0.as_str(), a.1.as_str()));
                     Ok(serde_json::to_value(query_knowledge_graph(
-                        paths, q, limit,
+                        paths, asks, q, limit,
                     )?)?)
                 }
                 other => Err(exo_core::ExoError::InvalidInput(format!(
@@ -1930,7 +2052,12 @@ fn dispatch_code(
                 .or_else(|| rest.get(1))
                 .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
             let t0 = Instant::now();
-            let res = query_codebase_memory(workspace, cbm_tool, cbm_args.as_ref())?;
+            let res = query_codebase_memory(
+                workspace,
+                Some(&paths.ast_cache_dir),
+                cbm_tool,
+                cbm_args.as_ref(),
+            )?;
             let ms = t0.elapsed().as_millis() as u64;
             let mut ev = SixClockEvent::now("code.cbm");
             ev.observe_ms = Some(ms);
@@ -2011,6 +2138,8 @@ fn dispatch_code(
                 files: split_csv(flags.get("files")),
                 tests: split_csv(flags.get("tests")),
                 auto_tests: flag_bool(flags, "auto-tests"),
+                tests_requested: flag_bool(flags, "auto-tests"),
+                all_tests: flag_bool(flags, "all-tests"),
                 fix: flag_bool(flags, "fix"),
                 readiness: flag_bool(flags, "readiness"),
                 skip_format: flag_bool(flags, "skip-format"),
@@ -2359,6 +2488,7 @@ fn dispatch(
             "binary": exo_core::engine_binary_id(),
             "transport": ["mcp-stdio-zero-tokio", "cli-json", "universal-agent-schema"],
             "root": paths.control_root,
+            "stateRoot": paths.state_root,
             "crates": [
                 exo_system::crate_ready(),
                 exo_code::crate_ready(),
@@ -2442,7 +2572,16 @@ fn dispatch(
                 record_six_clock(paths, &ev);
                 Ok(serde_json::to_value(manifest)?)
             }
-            "list" => Ok(serde_json::to_value(list_checkpoints(paths)?)?),
+            "list" if flag_bool(flags, "all") => {
+                Ok(serde_json::to_value(list_checkpoints(paths)?)?)
+            }
+            "list" => {
+                let ws = resolve_workspace(paths, ws_flag)?;
+                Ok(serde_json::to_value(list_checkpoints_of(
+                    paths,
+                    Path::new(&ws.path),
+                )?)?)
+            }
             "restore" => {
                 let id = rest.first().map(String::as_str).unwrap_or("");
                 if id.is_empty() {
@@ -2458,7 +2597,7 @@ fn dispatch(
                 Ok(report)
             }
             _ => Err(exo_core::ExoError::InvalidInput(
-                "Usage: checkpoint <create|list|restore>".to_string(),
+                "Usage: checkpoint <create|list [--all]|restore>".to_string(),
             )),
         },
 
@@ -2469,6 +2608,7 @@ fn dispatch(
             )?)?),
             "search" => Ok(serde_json::to_value(search_lessons(
                 paths,
+                None,
                 &rest.join(" "),
             )?)?),
             "add" => {
@@ -2539,9 +2679,11 @@ fn dispatch(
                 .map(String::as_str)
                 .or_else(|| (!action.is_empty()).then_some(action))
                 .unwrap_or("idle");
-            use exo_desktop::overlay::{OrbState, orb_begin_work, orb_report, orb_shutdown};
+            use exo_desktop::overlay::{
+                Embodied, OrbState, orb_begin_work, orb_embody, orb_report, orb_set_task, orb_shutdown,
+            };
             let wanted = state_str.to_ascii_lowercase();
-            let state = (0..=OrbState::Done as u8)
+            let state = (0..=OrbState::Queued as u8)
                 .map(OrbState::from_u8)
                 .find(|s| format!("{s:?}").to_ascii_lowercase().starts_with(&wanted))
                 .unwrap_or(OrbState::Idle);
@@ -2557,10 +2699,23 @@ fn dispatch(
                 flags.get("dark").map(String::as_str),
                 Some("0" | "false" | "off")
             );
+            let mood = flags.get("orb").map(|how| {
+                Embodied::parse(how).ok_or_else(|| {
+                    exo_core::ExoError::InvalidInput(format!(
+                        "'{how}': state:gesture:whisper, like eureka:pulse:Más rápido"
+                    ))
+                })
+            });
+            let mood = mood.transpose()?;
             if let Some(out_file) = flags.get("out") {
                 let out_path = std::path::PathBuf::from(out_file);
                 let (avg_us, fps_cap) = exo_desktop::overlay::render_orb_preview_png(
-                    &out_path, state, phase, ram_pct, dark_bg,
+                    &out_path,
+                    state,
+                    mood.as_ref(),
+                    phase,
+                    ram_pct,
+                    dark_bg,
                 )?;
                 return Ok(json!({
                     "ok": true,
@@ -2582,6 +2737,7 @@ fn dispatch(
                 (Phase::Orient, "Orientándome", None),
                 (Phase::Read, "Leyendo verify.rs", None),
                 (Phase::Edit, "Editando lanes.rs", None),
+                (Phase::Queued, "En cola: 900 MB libres", None),
                 (Phase::Compile, "Compilando exo-core", None),
                 (Phase::Test, "Tests 18/41", Some((18, 41))),
                 (Phase::Execute, "git status", None),
@@ -2593,8 +2749,29 @@ fn dispatch(
             let step = std::time::Duration::from_millis(
                 ((secs * 1000) / (tour.len() as u64 + 3)).max(400),
             );
+            if let Some(task) = flags.get("task") {
+                orb_set_task(task);
+            }
+            if let Some(how) = flags.get("orb") {
+                orb_embody(how);
+            }
+            // Without `--orb`, a stance every two phases, as an AI would say them.
+            let moods = [
+                "focused",
+                "skeptical:pulse:¿Seguro?",
+                "speculating:orbit:Podría ser esto",
+                "warning:recoil:Cuidado aquí",
+                "divergent::Busco otra idea",
+                "eureka:spark:4x más rápido",
+            ];
             let guard = orb_begin_work(OrbState::Thinking, None);
-            for (phase, label, progress) in tour {
+            for (at, (phase, label, progress)) in tour.into_iter().enumerate() {
+                if mood.is_none()
+                    && at % 2 == 0
+                    && let Some(how) = moods.get(at / 2)
+                {
+                    orb_embody(how);
+                }
                 orb_report(&TaskEvent {
                     phase,
                     label: label.to_string(),
@@ -2729,7 +2906,7 @@ mod tests {
         let tools_arr = tools_reply["result"]["tools"]
             .as_array()
             .expect("tools array");
-        assert_eq!(tools_arr.len(), 19);
+        assert_eq!(tools_arr.len(), 20);
 
         // 4. resources/list & prompts/get
         let res_list = process_mcp_message(
@@ -2763,9 +2940,9 @@ mod tests {
         );
 
         // 5. Universal LLM schema export formats (OpenAI, Gemini, Anthropic)
-        assert_eq!(export_agent_schemas("openai")["count"], 19);
-        assert_eq!(export_agent_schemas("gemini")["count"], 19);
-        assert_eq!(export_agent_schemas("anthropic")["count"], 19);
+        assert_eq!(export_agent_schemas("openai")["count"], 20);
+        assert_eq!(export_agent_schemas("gemini")["count"], 20);
+        assert_eq!(export_agent_schemas("anthropic")["count"], 20);
 
         let _ = fs::remove_dir_all(&tmp);
     }

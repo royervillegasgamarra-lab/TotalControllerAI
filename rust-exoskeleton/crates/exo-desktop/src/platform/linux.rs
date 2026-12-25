@@ -25,7 +25,9 @@ use crate::dpi_win32::{
     virtual_screen_bounds,
 };
 use crate::killswitch::KillSwitch;
-use crate::ocr::{OcrObserveReport, capture_surface_for_ocr, store_ocr_targets};
+use crate::ocr::{
+    MAX_OCR_LINES, OcrObserveReport, capture_surface_for_ocr, primary_lang, store_ocr_targets,
+};
 use crate::platform::{PlatformBackend, parse_atspi_nodes_json, parse_tesseract_tsv};
 use crate::uia::{UiaObserveReport, lookup_cached_uia_target, store_uia_snapshot};
 
@@ -448,7 +450,30 @@ fn linux_inject_hotkey(combo: &str) -> Result<String> {
     ))
 }
 
-fn linux_run_ocr(window_title: Option<&str>, limit: usize) -> Result<OcrObserveReport> {
+/// `es,en` as tesseract calls them: `spa+eng`.
+fn tesseract_langs(asked: &str) -> String {
+    let names: Vec<String> = asked
+        .split([',', '+', ' '])
+        .map(primary_lang)
+        .filter(|l| !l.is_empty() && l != "auto")
+        .map(|l| match l.as_str() {
+            "es" => "spa".to_string(),
+            "en" => "eng".to_string(),
+            "pt" => "por".to_string(),
+            "fr" => "fra".to_string(),
+            "de" => "deu".to_string(),
+            "it" => "ita".to_string(),
+            _ => l,
+        })
+        .collect();
+    names.join("+")
+}
+
+fn linux_run_ocr(
+    window_title: Option<&str>,
+    lang: Option<&str>,
+    limit: usize,
+) -> Result<OcrObserveReport> {
     let started = Instant::now();
     let tesseract = find_tool_binary(&["TOTALCONTROLLER_TESSERACT_BIN"], &["tesseract"])
         .ok_or_else(|| {
@@ -469,8 +494,11 @@ fn linux_run_ocr(window_title: Option<&str>, limit: usize) -> Result<OcrObserveR
         )
         .map_err(|e| ExoError::InvalidInput(format!("PNG encode for tesseract failed: {e}")))?;
 
+    let langs = lang.map(tesseract_langs).filter(|l| !l.is_empty());
     let mut child = Command::new(&tesseract)
-        .args(["stdin", "stdout", "--psm", "6", "tsv"])
+        .args(["stdin", "stdout", "--psm", "6"])
+        .args(langs.iter().flat_map(|l| ["-l", l.as_str()]))
+        .arg("tsv")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -497,15 +525,17 @@ fn linux_run_ocr(window_title: Option<&str>, limit: usize) -> Result<OcrObserveR
     };
     record_capture_surface(surface);
     let all_targets = parse_tesseract_tsv(&tsv, origin_x, origin_y, surface);
-    store_ocr_targets(&source, all_targets.clone());
+    let language = langs.unwrap_or_else(|| "tesseract".to_string());
+    store_ocr_targets(&source, &language, all_targets.clone());
 
-    let cap = limit.clamp(1, 200);
+    let cap = limit.clamp(1, MAX_OCR_LINES);
     let total_lines = all_targets.len();
     let targets = all_targets.into_iter().take(cap).collect::<Vec<_>>();
 
     Ok(OcrObserveReport {
         source,
-        language: "tesseract".to_string(),
+        language,
+        missing: Vec::new(),
         total_lines,
         returned: targets.len(),
         observe_ms: started.elapsed().as_millis() as u64,
@@ -588,8 +618,13 @@ impl PlatformBackend for LinuxBackend {
         capture_screen_with_options(paths, opts)
     }
 
-    fn run_ocr(&self, window_title: Option<&str>, limit: usize) -> Result<OcrObserveReport> {
-        linux_run_ocr(window_title, limit)
+    fn run_ocr(
+        &self,
+        window_title: Option<&str>,
+        lang: Option<&str>,
+        limit: usize,
+    ) -> Result<OcrObserveReport> {
+        linux_run_ocr(window_title, lang, limit)
     }
 
     fn poll_killswitch(&self, kill_switch: &KillSwitch) -> bool {

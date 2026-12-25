@@ -93,6 +93,34 @@ pub fn shorten(s: &str, max: usize) -> String {
     format!("{head}…")
 }
 
+/// File that a call works on, for the line under the Orb. `Some("")` when it is about something
+/// else, and `None` when it goes on with what the session had in hand: checking it, running it.
+pub fn in_hand(tool: &str, args: &Value) -> Option<String> {
+    let path = match tool {
+        "tca_batch" | "tca_code_edit_tx" => match args["ops"].as_array().map(Vec::as_slice) {
+            Some([op, ..]) => op["path"].as_str(),
+            _ => text(args, "file").or_else(|| text(args, "path")),
+        },
+        "tca_code_map" => text(args, "target").filter(|t| *t != "."),
+        "tca_code_lsp" => text(args, "file"),
+        _ => None,
+    };
+    if let Some(path) = path {
+        return Some(shorten(short_name(path), 32));
+    }
+    let goes_on = matches!(
+        tool,
+        "tca_batch"
+            | "tca_code_edit_tx"
+            | "tca_code_verify"
+            | "tca_code_impact"
+            | "tca_checkpoint"
+            | "tca_loop"
+            | "tca_sys_and_memory"
+    );
+    (!goes_on).then(String::new)
+}
+
 /// Phase and label shown while the call runs. `tool` is the canonical name.
 pub fn describe(tool: &str, args: &Value) -> (Phase, String) {
     let file = |keys: &[&str]| {
@@ -124,6 +152,7 @@ pub fn describe(tool: &str, args: &Value) -> (Phase, String) {
         "tca_code_localize" => (Phase::Read, with("Localizando", file(&["query"]))),
         "tca_code_search" => (Phase::Read, with("Buscando", file(&["pattern"]))),
         "tca_code_impact" => (Phase::Read, "Midiendo impacto".to_string()),
+        "tca_context_pack" => (Phase::Orient, "Poniéndome al día".to_string()),
         "tca_code_lsp" | "tca_code_cbm_query" => {
             (Phase::Read, with("Consultando", file(&["file", "symbol"])))
         }
@@ -285,6 +314,27 @@ mod tests {
                 tool.name
             );
         }
+    }
+
+    #[test]
+    fn the_file_in_hand_stays_while_it_is_checked() {
+        let at = |tool: &str, args: Value| in_hand(tool, &args);
+        let edit = json!({ "ops": [{ "path": "src/auth.rs" }, { "path": "b.rs" }] });
+        assert_eq!(at("tca_batch", edit).as_deref(), Some("auth.rs"));
+        assert_eq!(
+            at("tca_code_map", json!({ "target": "C:\\x\\main.rs" })).as_deref(),
+            Some("main.rs")
+        );
+        assert_eq!(at("tca_code_verify", json!({})), None);
+        assert_eq!(at("tca_sys_and_memory", json!({ "domain": "exec" })), None);
+        assert_eq!(
+            at("tca_browser", json!({ "op": "tabs" })).as_deref(),
+            Some("")
+        );
+        assert_eq!(
+            at("tca_code_map", json!({ "target": "." })).as_deref(),
+            Some("")
+        );
     }
 
     #[test]

@@ -15,7 +15,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{ControlPaths, MAX_GRAPH_EDGES, MAX_GRAPH_ENTITIES};
-use crate::{ExoError, Result};
+use crate::{ExoError, Result, shelf};
 
 fn default_utility_score() -> f64 {
     1.0
@@ -47,6 +47,9 @@ pub struct GraphEntity {
     pub id: String,
     pub kind: String,
     pub summary: String,
+    /// The project that it is about. Without it, it is for all of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -63,6 +66,8 @@ pub struct GraphEdge {
     pub from: String,
     pub relation: String,
     pub to: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -227,32 +232,19 @@ fn load_store(paths: &ControlPaths) -> Result<Vec<Lesson>> {
         save_store(paths, &defaults)?;
         return Ok(defaults);
     }
-    let raw = fs::read_to_string(&paths.lessons_file)?;
-    Ok(serde_json::from_str(&raw)?)
+    Ok(shelf::read(&paths.lessons_file)?.unwrap_or_else(default_lessons))
 }
 
 fn save_store(paths: &ControlPaths, items: &[Lesson]) -> Result<()> {
-    fs::create_dir_all(&paths.memory_dir)?;
-    let raw = serde_json::to_string_pretty(items)?;
-    fs::write(&paths.lessons_file, raw)?;
-    Ok(())
+    shelf::write(&paths.lessons_file, items)
 }
 
 pub fn load_graph(paths: &ControlPaths) -> Result<KnowledgeGraph> {
-    fs::create_dir_all(&paths.memory_dir)?;
-    let p = graph_file_path(paths);
-    if !p.exists() {
-        return Ok(KnowledgeGraph::default());
-    }
-    let raw = fs::read_to_string(&p)?;
-    Ok(serde_json::from_str(&raw)?)
+    Ok(shelf::read(&graph_file_path(paths))?.unwrap_or_default())
 }
 
 fn save_graph(paths: &ControlPaths, graph: &KnowledgeGraph) -> Result<()> {
-    fs::create_dir_all(&paths.memory_dir)?;
-    let p = graph_file_path(paths);
-    fs::write(p, serde_json::to_string_pretty(graph)?)?;
-    Ok(())
+    shelf::write(&graph_file_path(paths), graph)
 }
 
 pub fn list_lessons(paths: &ControlPaths, scope: Option<&str>) -> Result<Vec<Lesson>> {
@@ -267,12 +259,17 @@ pub fn list_lessons(paths: &ControlPaths, scope: Option<&str>) -> Result<Vec<Les
 }
 
 /// BM25-ranked semantic/lexical lesson retrieval (falls back to substring match for 1-char queries).
-pub fn search_lessons(paths: &ControlPaths, query: &str) -> Result<Vec<Lesson>> {
+/// With `scope`, those of that project and the ones for all.
+pub fn search_lessons(
+    paths: &ControlPaths,
+    scope: Option<&str>,
+    query: &str,
+) -> Result<Vec<Lesson>> {
     let q = query.trim();
+    let all = list_lessons(paths, scope)?;
     if q.is_empty() {
-        return list_lessons(paths, None);
+        return Ok(all);
     }
-    let all = load_store(paths)?;
     let ranked = bm25_rank(&all, q, |l| {
         format!(
             "{} {} {} {} {}",
@@ -310,6 +307,7 @@ pub fn add_lesson(
             "add_lesson requires non-empty id and rule".to_string(),
         ));
     }
+    let _own = shelf::hold(&paths.memory_dir)?;
     let mut all = load_store(paths)?;
     let prior_utility = all
         .iter()
@@ -345,11 +343,25 @@ pub fn add_lesson(
     Ok(entry)
 }
 
+/// What a project may see: its own and what is for all. Without `asks`, everything.
+pub fn is_for(project: Option<&str>, asks: Option<&str>) -> bool {
+    match (project, asks) {
+        (Some(own), Some(asks)) => own.eq_ignore_ascii_case(asks),
+        _ => true,
+    }
+}
+
+fn same_owner(a: Option<&str>, b: Option<&str>) -> bool {
+    a.map(str::to_ascii_lowercase) == b.map(str::to_ascii_lowercase)
+}
+
 /// Upserts an entity and optional directed relation edge in the local LightRAG-style Knowledge Graph.
 /// Automatically triggers utility-decay `compact_memory` whenever `entities > MAX_GRAPH_ENTITIES`
 /// or `edges > MAX_GRAPH_EDGES` to maintain strict O(1) disk & RAM bounds.
+/// The same name in two projects is two entities.
 pub fn upsert_graph_knowledge(
     paths: &ControlPaths,
+    project: Option<&str>,
     entity_id: &str,
     kind: &str,
     summary: &str,
@@ -362,15 +374,18 @@ pub fn upsert_graph_knowledge(
             "graph-upsert requires a non-empty entity id".to_string(),
         ));
     }
+    let _own = shelf::hold(&paths.memory_dir)?;
     let mut graph = load_graph(paths)?;
     let now = Utc::now().to_rfc3339();
     let prior_utility = graph
         .entities
         .iter()
-        .find(|e| e.id.eq_ignore_ascii_case(id_c))
+        .find(|e| e.id.eq_ignore_ascii_case(id_c) && same_owner(e.project.as_deref(), project))
         .map(|e| e.utility_score)
         .unwrap_or(1.0);
-    graph.entities.retain(|e| !e.id.eq_ignore_ascii_case(id_c));
+    graph.entities.retain(|e| {
+        !(e.id.eq_ignore_ascii_case(id_c) && same_owner(e.project.as_deref(), project))
+    });
     graph.entities.push(GraphEntity {
         id: id_c.to_string(),
         kind: if kind.trim().is_empty() {
@@ -379,6 +394,7 @@ pub fn upsert_graph_knowledge(
             kind.trim().to_string()
         },
         summary: summary.trim().to_string(),
+        project: project.map(str::to_string),
         tags: tags.to_vec(),
         updated_at: Some(now.clone()),
         utility_score: (prior_utility + 0.5).min(100.0),
@@ -392,12 +408,14 @@ pub fn upsert_graph_knowledge(
             graph.edges.retain(|e| {
                 !(e.from.eq_ignore_ascii_case(id_c)
                     && e.relation.eq_ignore_ascii_case(rel_c)
-                    && e.to.eq_ignore_ascii_case(to_c))
+                    && e.to.eq_ignore_ascii_case(to_c)
+                    && same_owner(e.project.as_deref(), project))
             });
             graph.edges.push(GraphEdge {
                 from: id_c.to_string(),
                 relation: rel_c.to_string(),
                 to: to_c.to_string(),
+                project: project.map(str::to_string),
                 note: note.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
                 updated_at: Some(now),
             });
@@ -407,7 +425,7 @@ pub fn upsert_graph_knowledge(
     save_graph(paths, &graph)?;
 
     if graph.entities.len() > MAX_GRAPH_ENTITIES || graph.edges.len() > MAX_GRAPH_EDGES {
-        let _ = compact_memory(paths, MAX_GRAPH_ENTITIES);
+        let _ = compact_held(paths, MAX_GRAPH_ENTITIES);
         return load_graph(paths);
     }
 
@@ -415,14 +433,23 @@ pub fn upsert_graph_knowledge(
 }
 
 /// Performs dual-level LightRAG-style retrieval: BM25 over entities + 1-hop connected edges + BM25 lessons.
+/// With `asks`, only what that project may see; `scope` is how its lessons call it.
 pub fn query_knowledge_graph(
     paths: &ControlPaths,
+    asks: Option<(&str, &str)>,
     query: &str,
     limit: usize,
 ) -> Result<GraphQueryReport> {
     let q = query.trim();
     let cap = limit.clamp(1, 30);
-    let graph = load_graph(paths)?;
+    let mut graph = load_graph(paths)?;
+    let project = asks.map(|(project, _)| project);
+    graph
+        .entities
+        .retain(|e| is_for(e.project.as_deref(), project));
+    graph
+        .edges
+        .retain(|e| is_for(e.project.as_deref(), project));
 
     let ranked_ent = bm25_rank(&graph.entities, q, |e| {
         format!("{} {} {} {}", e.id, e.kind, e.summary, e.tags.join(" "))
@@ -456,7 +483,10 @@ pub fn query_knowledge_graph(
         .take(cap * 2)
         .collect();
 
-    let ranked_lessons: Vec<Lesson> = search_lessons(paths, q)?.into_iter().take(cap).collect();
+    let ranked_lessons: Vec<Lesson> = search_lessons(paths, asks.map(|(_, scope)| scope), q)?
+        .into_iter()
+        .take(cap)
+        .collect();
 
     Ok(GraphQueryReport {
         query: q.to_string(),
@@ -472,6 +502,11 @@ pub fn query_knowledge_graph(
 ///   and unioning tags.
 /// - Evicts the lowest tail strictly within `max_entities <= MAX_GRAPH_ENTITIES` and `MAX_GRAPH_EDGES`.
 pub fn compact_memory(paths: &ControlPaths, max_items: usize) -> Result<MemoryCompactReport> {
+    let _own = shelf::hold(&paths.memory_dir)?;
+    compact_held(paths, max_items)
+}
+
+fn compact_held(paths: &ControlPaths, max_items: usize) -> Result<MemoryCompactReport> {
     let now = Utc::now();
     let entity_cap = max_items.clamp(10, MAX_GRAPH_ENTITIES);
     let edge_cap = (entity_cap * 2).min(MAX_GRAPH_EDGES);
@@ -488,6 +523,8 @@ pub fn compact_memory(paths: &ControlPaths, max_items: usize) -> Result<MemoryCo
         } else {
             key
         };
+        // The same title in two projects is two rules.
+        let dedup_key = format!("{}|{dedup_key}", l.scope.to_ascii_lowercase());
         match merged_lessons.get_mut(&dedup_key) {
             Some(existing) => {
                 existing.utility_score = existing.utility_score.max(l.utility_score) + 0.25;
@@ -527,6 +564,8 @@ pub fn compact_memory(paths: &ControlPaths, max_items: usize) -> Result<MemoryCo
         } else {
             key
         };
+        let owner = e.project.as_deref().unwrap_or("").to_ascii_lowercase();
+        let dedup_key = format!("{owner}|{dedup_key}");
         match merged_entities.get_mut(&dedup_key) {
             Some(existing) => {
                 existing.utility_score = (existing.utility_score + e.utility_score).min(100.0);
@@ -573,7 +612,8 @@ pub fn compact_memory(paths: &ControlPaths, max_items: usize) -> Result<MemoryCo
     let mut seen_ed: HashMap<String, GraphEdge> = HashMap::new();
     for ed in graph.edges {
         let k = format!(
-            "{}:{}:{}",
+            "{}|{}:{}:{}",
+            ed.project.as_deref().unwrap_or("").to_ascii_lowercase(),
             ed.from.to_ascii_lowercase(),
             ed.relation.to_ascii_lowercase(),
             ed.to.to_ascii_lowercase()
@@ -628,6 +668,59 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_project_sees_its_own_memory_and_the_common_one() {
+        let root = std::env::temp_dir().join(format!("tca_mem_ws_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let paths = ControlPaths::from_root(root.clone());
+        for (project, said) in [
+            (Some("c:/a"), "alpha way"),
+            (Some("c:/b"), "beta way"),
+            (None, "common way"),
+        ] {
+            let edge = Some(("recovered_by", said, None));
+            upsert_graph_knowledge(&paths, project, "fail:build", "recovery", said, &[], edge)
+                .expect("upsert");
+        }
+        for scope in ["a", "b", "global"] {
+            add_lesson(
+                &paths,
+                &format!("rule-{scope}"),
+                scope,
+                "lesson",
+                "one way to build",
+                "t",
+            )
+            .expect("lesson");
+        }
+        let see = |asks| {
+            let found = query_knowledge_graph(&paths, asks, "way", 30).expect("query");
+            let mut said: Vec<String> = found
+                .matched_entities
+                .into_iter()
+                .map(|e| e.summary)
+                .collect();
+            said.extend(found.related_edges.into_iter().map(|e| e.to));
+            said.extend(found.ranked_lessons.into_iter().map(|l| l.id));
+            said.join(" ")
+        };
+        for step in ["written", "compacted"] {
+            let a = see(Some(("C:/A", "a")));
+            assert!(
+                a.contains("alpha") && a.contains("common") && a.contains("rule-a"),
+                "{step} {a}"
+            );
+            assert!(!a.contains("beta") && !a.contains("rule-b"), "{step} {a}");
+            let all = see(None);
+            assert!(
+                all.contains("alpha") && all.contains("beta"),
+                "{step} {all}"
+            );
+            compact_memory(&paths, 100).expect("compact");
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn memory_bm25_and_knowledge_graph_roundtrip() {
         let tmp = std::env::temp_dir().join(format!("tca_mem_v2_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
@@ -646,11 +739,12 @@ mod tests {
         assert!(added.utility_score >= 1.0);
         assert!(!added.last_used_at.is_empty());
 
-        let found = search_lessons(&paths, "zero-dependency native").expect("bm25 search");
+        let found = search_lessons(&paths, None, "zero-dependency native").expect("bm25 search");
         assert_eq!(found[0].id, "rust-gnu-linker");
 
         upsert_graph_knowledge(
             &paths,
+            None,
             "blender-glb-export",
             "bug",
             "Windows UNC verbatim prefix broke glTF exporter",
@@ -659,7 +753,8 @@ mod tests {
         )
         .expect("graph upsert");
 
-        let q = query_knowledge_graph(&paths, "blender gltf windows", 10).expect("graph query");
+        let q =
+            query_knowledge_graph(&paths, None, "blender gltf windows", 10).expect("graph query");
         assert!(!q.matched_entities.is_empty());
         assert_eq!(q.related_edges.len(), 1);
         assert_eq!(q.related_edges[0].to, "strip_win_verbatim");
@@ -683,6 +778,7 @@ mod tests {
         let mut edges = Vec::new();
         for i in 0..265 {
             entities.push(GraphEntity {
+                project: None,
                 id: format!("node_{i}"),
                 kind: "concept".to_string(),
                 summary: format!("Item {i}"),
@@ -692,6 +788,7 @@ mod tests {
                 last_used_at: old_ts.clone(),
             });
             edges.push(GraphEdge {
+                project: None,
                 from: format!("node_{i}"),
                 relation: "links".to_string(),
                 to: format!("node_{}", (i + 1) % 265),
@@ -699,6 +796,7 @@ mod tests {
                 updated_at: Some(old_ts.clone()),
             });
             edges.push(GraphEdge {
+                project: None,
                 from: format!("node_{i}"),
                 relation: "ref".to_string(),
                 to: format!("node_{}", (i + 2) % 265),
@@ -708,6 +806,7 @@ mod tests {
         }
         // Add near-duplicate pair with high utility
         entities.push(GraphEntity {
+            project: None,
             id: "Hot-Anchor".to_string(),
             kind: "rule".to_string(),
             summary: "High utility anchor".to_string(),
@@ -717,6 +816,7 @@ mod tests {
             last_used_at: fresh_ts.clone(),
         });
         entities.push(GraphEntity {
+            project: None,
             id: "hot_anchor".to_string(),
             kind: "rule".to_string(),
             summary: "High utility anchor updated".to_string(),
@@ -729,6 +829,7 @@ mod tests {
 
         let after = upsert_graph_knowledge(
             &paths,
+            None,
             "newest-trigger",
             "event",
             "Triggers auto-compaction",

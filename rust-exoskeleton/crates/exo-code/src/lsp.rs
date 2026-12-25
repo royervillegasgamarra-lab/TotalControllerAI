@@ -13,16 +13,18 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use exo_core::config::{find_tool_binary, normalize_rel_path};
 use exo_core::privacy::{elide_middle, is_sensitive_path, redact_secrets};
-use exo_core::proc::{env_deadline, terminate_process_tree};
+use exo_core::proc::{env_deadline, output_with_deadline, terminate_process_tree};
 use exo_core::workspaces::Workspace;
+use exo_core::workspaces::main_folder;
 use exo_core::{ExoError, Result, task};
-use serde::Serialize;
+use exo_system::HeavyTaskLock;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::diff::content_hash;
@@ -42,8 +44,20 @@ const LSP_REAPER_POLL_SECS: u64 = 15;
 const LSP_REQUEST_DEADLINE_MS: u64 = 8_000;
 /// How long a server that failed is skipped before it gets another chance.
 const LSP_BROKEN_RETRY: Duration = Duration::from_secs(600);
+/// With this much free, a server is kept for longer and may do more.
+const AMPLE_RAM_MB: u64 = 4_096;
+/// Until its first answer a server reads the project and the standard library, so it is given
+/// this many times the deadline.
+const FIRST_ANSWER_TIMES: u32 = 3;
+/// With less than this free, a server that nobody is asking is closed before its time.
+const TIGHT_RAM_MB: u64 = 300;
+/// A server that is reading a project is stopped when only this is left: the computer would crawl,
+/// and the index of the engine answers too.
+const LEAST_RAM_MB: u64 = 120;
+const MEMORY_LOOKS: Duration = Duration::from_millis(500);
+const LSP_AMPLE_TTL_SECS: u64 = 600;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LspQueryOptions {
     pub op: String,
     pub file: Option<String>,
@@ -124,24 +138,7 @@ fn discover_lsp_server(repo: &Path, ext: &str) -> Option<(String, PathBuf, Vec<S
                 )
             })
         }
-        "rs" => {
-            if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
-                let ra_name = if cfg!(windows) {
-                    "rust-analyzer.exe"
-                } else {
-                    "rust-analyzer"
-                };
-                let cargo_ra = PathBuf::from(home).join(".cargo").join("bin").join(ra_name);
-                if cargo_ra.is_file() {
-                    return Some(("rust-analyzer".to_string(), cargo_ra, Vec::new()));
-                }
-            }
-            find_tool_binary(
-                &["TOTALCONTROLLER_RUST_ANALYZER_BIN"],
-                &["rust-analyzer.exe", "rust-analyzer"],
-            )
-            .map(|p| ("rust-analyzer".to_string(), p, Vec::new()))
-        }
+        "rs" => rust_analyzer(repo).map(|p| ("rust-analyzer".to_string(), p, Vec::new())),
         "py" => find_tool_binary(
             &["TOTALCONTROLLER_PY_LSP_BIN"],
             &[
@@ -166,6 +163,54 @@ fn discover_lsp_server(repo: &Path, ext: &str) -> Option<(String, PathBuf, Vec<S
         }),
         _ => None,
     }
+}
+
+/// The one that the user chose, the one of the toolchain of the project, or any other. What is in
+/// `.cargo/bin` next to rustup is only a door to the second one, that opens to nothing when the
+/// component is not installed.
+fn rust_analyzer(repo: &Path) -> Option<PathBuf> {
+    if let Ok(chosen) = std::env::var("TOTALCONTROLLER_RUST_ANALYZER_BIN") {
+        let chosen = PathBuf::from(chosen.trim());
+        if chosen.is_file() {
+            return Some(chosen);
+        }
+    }
+    let mut ask = Command::new("rustup");
+    ask.args(["which", "rust-analyzer"])
+        .current_dir(repo)
+        // To look for it must not download a toolchain.
+        .env("RUSTUP_AUTO_INSTALL", "0");
+    let rustup = output_with_deadline(&mut ask, Duration::from_secs(5));
+    if let Ok(out) = &rustup
+        && out.success
+    {
+        let path = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    find_tool_binary(&[], &["rust-analyzer.exe", "rust-analyzer"]).filter(|found| {
+        let folder = found.parent().unwrap_or(found);
+        !["rustup.exe", "rustup"]
+            .iter()
+            .any(|r| folder.join(r).is_file())
+    })
+}
+
+/// What rust-analyzer may do. Running the build scripts and macros of the project is what lets it
+/// see generated code, and it is a build: only with memory to spare.
+fn rust_options() -> Value {
+    let ample = exo_core::admission::free_ram_mb() >= AMPLE_RAM_MB;
+    json!({
+        // The checks are ours, and two builds at once would wait for each other.
+        "checkOnSave": false,
+        "cargo": { "targetDir": true, "buildScripts": { "enable": ample } },
+        "procMacro": { "enable": ample },
+        "cachePriming": { "enable": ample },
+        // Fewer things at once is less memory at the worst moment. Null is its own choice.
+        "numThreads": if ample { Value::Null } else { json!(2) },
+        "lru": { "capacity": if ample { Value::Null } else { json!(64) } },
+    })
 }
 
 fn write_lsp_frame<W: Write>(writer: &mut W, msg: &Value) -> std::io::Result<()> {
@@ -208,6 +253,15 @@ enum LspWait {
     /// It is still reading the project. Not a fault: the next call will find it further on.
     Indexing,
     Refused(String),
+    /// Nearly nothing was left while it read the project.
+    Memory(u64),
+}
+
+/// A file as the server was told it is.
+struct OpenDoc {
+    path: PathBuf,
+    version: i32,
+    hash: String,
 }
 
 /// A running server. Its pipes belong to two threads, so neither a server that never answers nor
@@ -218,14 +272,25 @@ struct CachedLspSession {
     outbox: Sender<Value>,
     inbox: Receiver<Value>,
     next_id: u64,
-    opened_docs: HashMap<String, i32>,
+    opened_docs: HashMap<String, OpenDoc>,
     last_used: Instant,
     /// Requests in a row that hit the deadline.
     timeouts: u32,
     /// Work it has announced and not finished, such as indexing.
     busy: HashSet<String>,
+    /// Whether it says that it has read all it had to. Only rust-analyzer says it, and it is the
+    /// one thing to believe: its works come one after another, with nothing announced in between.
+    quiescent: Option<bool>,
+    /// Whether it has answered something since it started or was given a folder.
+    has_answered: bool,
+    /// When the memory was last looked at, and whether it was short then.
+    memory: (Instant, bool),
     /// Last diagnostics it published for each file.
     published: HashMap<String, Value>,
+    /// Folders it has open: the project and its worktrees.
+    folders: HashSet<String>,
+    /// What it is told when it asks for its settings.
+    settings: Value,
 }
 
 impl CachedLspSession {
@@ -239,6 +304,15 @@ impl CachedLspSession {
 
     /// Takes the next message until `deadline`, attending to what is not a response.
     fn next_response(&mut self, deadline: Instant) -> std::result::Result<Option<Value>, LspWait> {
+        if !self.has_answered && self.memory.0.elapsed() >= MEMORY_LOOKS {
+            let free = exo_core::admission::free_ram_mb();
+            let is_short = free < LEAST_RAM_MB;
+            // Once may be a moment of another program.
+            if is_short && self.memory.1 {
+                return Err(LspWait::Memory(free));
+            }
+            self.memory = (Instant::now(), is_short);
+        }
         let left = deadline.saturating_duration_since(Instant::now());
         // In short waits, so that a cancelled call does not stay here.
         let msg = match self
@@ -269,6 +343,7 @@ impl CachedLspSession {
                     _ => {}
                 }
             }
+            "experimental/serverStatus" => self.quiescent = params["quiescent"].as_bool(),
             "textDocument/publishDiagnostics" => {
                 if let Some(uri) = params["uri"].as_str() {
                     self.published
@@ -278,9 +353,15 @@ impl CachedLspSession {
             _ => {}
         }
         if let Some(id) = msg.get("id") {
-            // One answer per requested item: "no configuration".
+            // One answer per requested item.
             let result = match (method, params["items"].as_array()) {
-                ("workspace/configuration", Some(items)) => json!(vec![Value::Null; items.len()]),
+                ("workspace/configuration", Some(items)) => items
+                    .iter()
+                    .map(|i| match i["section"].as_str() {
+                        Some("rust-analyzer") => self.settings.clone(),
+                        _ => Value::Null,
+                    })
+                    .collect(),
                 _ => Value::Null,
             };
             self.send(json!({ "jsonrpc": "2.0", "id": id, "result": result }));
@@ -304,24 +385,72 @@ impl CachedLspSession {
         params: &Value,
         deadline: Instant,
     ) -> std::result::Result<Value, LspWait> {
-        let id = self.next_id;
-        self.next_id += 1;
-        self.send(json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }));
-        let msg = self.wait_response(id, deadline).inspect_err(|_| {
-            self.send(json!({
-                "jsonrpc": "2.0", "method": "$/cancelRequest", "params": { "id": id }
-            }));
-        })?;
-        match msg.get("error") {
-            None => Ok(msg.get("result").cloned().unwrap_or(Value::Null)),
-            // The content changed or the server is not ready yet.
-            Some(e) if matches!(e["code"].as_i64(), Some(-32801 | -32802)) => {
-                Err(LspWait::Indexing)
+        loop {
+            let id = self.next_id;
+            self.next_id += 1;
+            self.send(json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }));
+            let msg = self.wait_response(id, deadline).inspect_err(|_| {
+                self.send(json!({
+                    "jsonrpc": "2.0", "method": "$/cancelRequest", "params": { "id": id }
+                }));
+            })?;
+            match msg.get("error") {
+                None => return Ok(msg.get("result").cloned().unwrap_or(Value::Null)),
+                // Something changed while it was answering: the same question is good again.
+                Some(e) if matches!(e["code"].as_i64(), Some(-32801 | -32802)) => {
+                    if Instant::now() + Duration::from_millis(200) >= deadline {
+                        return Err(LspWait::Indexing);
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                }
+                Some(e) => {
+                    return Err(LspWait::Refused(
+                        e["message"].as_str().unwrap_or("unknown error").to_string(),
+                    ));
+                }
             }
-            Some(e) => Err(LspWait::Refused(
-                e["message"].as_str().unwrap_or("unknown error").to_string(),
-            )),
         }
+    }
+
+    /// Tells it how the open files are now. It believes this before the disk, so one that was
+    /// edited after an older question would be answered as it was; and saying that a file changed
+    /// when it did not throws away what the server had worked out.
+    fn sync_docs(&mut self, uri: &str, path: &Path, lang: &str, text: String) {
+        if !self.opened_docs.contains_key(uri) {
+            let doc = json!({ "uri": uri, "languageId": lang, "version": 1, "text": text });
+            self.send(json!({
+                "jsonrpc": "2.0", "method": "textDocument/didOpen", "params": { "textDocument": doc }
+            }));
+            let doc = OpenDoc {
+                path: path.to_path_buf(),
+                version: 1,
+                hash: content_hash(&text),
+            };
+            self.opened_docs.insert(uri.to_string(), doc);
+        }
+        let outbox = &self.outbox;
+        self.opened_docs.retain(|uri, doc| {
+            let Ok(text) = fs::read_to_string(&doc.path) else {
+                let _ = outbox.send(json!({
+                    "jsonrpc": "2.0", "method": "textDocument/didClose",
+                    "params": { "textDocument": { "uri": uri } }
+                }));
+                return false;
+            };
+            let hash = content_hash(&text);
+            if hash != doc.hash {
+                doc.version += 1;
+                doc.hash = hash;
+                let _ = outbox.send(json!({
+                    "jsonrpc": "2.0", "method": "textDocument/didChange",
+                    "params": {
+                        "textDocument": { "uri": uri, "version": doc.version },
+                        "contentChanges": [{ "text": text }]
+                    }
+                }));
+            }
+            true
+        });
     }
 
     /// Lets a server finish what it has announced. `settle` is the time given to a new one to
@@ -331,14 +460,25 @@ impl CachedLspSession {
         settle: Duration,
         deadline: Instant,
     ) -> std::result::Result<(), LspWait> {
-        let quiet = Instant::now() + settle;
-        while !self.busy.is_empty() || Instant::now() < quiet {
+        // One that says when it is ready has to say it again after a change.
+        let before = self.quiescent.filter(|_| !settle.is_zero());
+        if before.is_some() {
+            self.quiescent = None;
+        }
+        let quiet = Instant::now() + if before.is_some() { settle * 6 } else { settle };
+        loop {
+            let ready = match self.quiescent {
+                Some(ready) => ready,
+                None => self.busy.is_empty() && Instant::now() >= quiet,
+            };
+            if ready {
+                return Ok(());
+            }
             match self.next_response(deadline) {
-                Err(LspWait::Deadline) if !self.busy.is_empty() => return Err(LspWait::Indexing),
+                Err(LspWait::Deadline) => return Err(LspWait::Indexing),
                 other => other?,
             };
         }
-        Ok(())
     }
 
     fn diagnostics(&mut self, uri: &str, deadline: Instant) -> std::result::Result<Value, LspWait> {
@@ -354,7 +494,8 @@ impl CachedLspSession {
                 // Servers publish in rounds, the syntax first and then the types.
                 quiet = Some(Instant::now() + Duration::from_millis(700));
             }
-            if quiet.is_some_and(|q| Instant::now() >= q) && self.busy.is_empty() {
+            let at_work = self.quiescent.map_or(!self.busy.is_empty(), |ready| !ready);
+            if quiet.is_some_and(|q| Instant::now() >= q) && !at_work {
                 return Ok(self.published.get(&key).cloned().unwrap_or_default());
             }
         }
@@ -448,7 +589,13 @@ fn lsp_idle_ttl() -> Duration {
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
         .map(|s| s.clamp(10, 600))
-        .unwrap_or(LSP_SESSION_IDLE_TTL_SECS);
+        .unwrap_or_else(|| {
+            if exo_core::admission::free_ram_mb() >= AMPLE_RAM_MB {
+                LSP_AMPLE_TTL_SECS
+            } else {
+                LSP_SESSION_IDLE_TTL_SECS
+            }
+        });
     Duration::from_secs(secs)
 }
 
@@ -492,7 +639,11 @@ fn ensure_lsp_reaper_started() {
             .spawn(|| {
                 loop {
                     thread::sleep(Duration::from_secs(LSP_REAPER_POLL_SECS));
-                    let ttl = lsp_idle_ttl();
+                    let ttl = if exo_core::admission::free_ram_mb() < TIGHT_RAM_MB {
+                        Duration::from_secs(LSP_REAPER_POLL_SECS)
+                    } else {
+                        lsp_idle_ttl()
+                    };
                     if let Ok(mut guard) = lsp_pool().lock()
                         && !guard.is_empty()
                     {
@@ -563,7 +714,16 @@ fn spawn_lsp_session(
         last_used: Instant::now(),
         timeouts: 0,
         busy: HashSet::new(),
+        quiescent: None,
+        has_answered: false,
+        memory: (Instant::now(), false),
         published: HashMap::new(),
+        folders: HashSet::from([folder_uri(repo)]),
+        settings: if lang_group_for_ext(ext) == "rs" {
+            rust_options()
+        } else {
+            Value::Null
+        },
     };
     session.send(json!({
         "jsonrpc": "2.0",
@@ -572,9 +732,12 @@ fn spawn_lsp_session(
         "params": {
             "processId": std::process::id(),
             "rootUri": path_to_file_uri(repo),
+            "workspaceFolders": [{ "uri": path_to_file_uri(repo), "name": "project" }],
+            "initializationOptions": session.settings,
             "capabilities": {
+                "experimental": { "serverStatusNotification": true },
                 "window": { "workDoneProgress": true },
-                "workspace": { "configuration": true, "workspaceEdit": { "documentChanges": true } },
+                "workspace": { "configuration": true, "workspaceFolders": true, "workspaceEdit": { "documentChanges": true } },
                 "textDocument": {
                     "synchronization": { "didSave": false, "willSave": false },
                     "publishDiagnostics": { "versionSupport": false },
@@ -603,6 +766,43 @@ fn spawn_lsp_session(
     Ok(session)
 }
 
+fn folder_uri(repo: &Path) -> String {
+    uri_key(&path_to_file_uri(repo))
+}
+
+/// The use of the server of a project, for one question at a time: a second one would find it
+/// taken and would start another server.
+struct Using(LspPoolKey);
+
+static IN_USE: Mutex<Vec<LspPoolKey>> = Mutex::new(Vec::new());
+static FREED: Condvar = Condvar::new();
+
+impl Using {
+    fn wait(key: &LspPoolKey, limit: Duration) -> Option<Self> {
+        let started = Instant::now();
+        let mut busy = IN_USE.lock().unwrap_or_else(PoisonError::into_inner);
+        while busy.contains(key) {
+            if started.elapsed() >= limit || task::is_cancelled() {
+                return None;
+            }
+            busy = FREED
+                .wait_timeout(busy, Duration::from_millis(100))
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        busy.push(key.clone());
+        Some(Self(key.clone()))
+    }
+}
+
+impl Drop for Using {
+    fn drop(&mut self) {
+        let mut busy = IN_USE.lock().unwrap_or_else(PoisonError::into_inner);
+        busy.retain(|k| *k != self.0);
+        FREED.notify_all();
+    }
+}
+
 fn return_to_pool(key: LspPoolKey, mut sess: CachedLspSession) {
     sess.last_used = Instant::now();
     let Ok(mut guard) = lsp_pool().lock() else {
@@ -628,7 +828,7 @@ fn return_to_pool(key: LspPoolKey, mut sess: CachedLspSession) {
 
 /// Asks the external server, or explains why it could not answer. Never takes longer than one
 /// startup plus one request deadline, and a server that failed is skipped afterwards.
-fn try_external_lsp_query(
+pub(crate) fn try_external_lsp_query(
     repo: &Path,
     file_abs: &Path,
     ext: &str,
@@ -639,16 +839,30 @@ fn try_external_lsp_query(
     if group == "other" {
         return Err(format!("no language server supported for .{ext}"));
     }
-    let repo_key = fs::canonicalize(repo)
-        .unwrap_or_else(|_| repo.to_path_buf())
+    // rust-analyzer can have several folders open, so the worktrees of a project share one.
+    let home = if group == "rs" {
+        main_folder(repo)
+    } else {
+        repo.to_path_buf()
+    };
+    let repo_key = fs::canonicalize(&home)
+        .unwrap_or(home)
         .to_string_lossy()
         .to_ascii_lowercase();
     let pool_key: LspPoolKey = (repo_key, group.to_string());
-    if let Some(reason) = known_broken(&pool_key) {
+    // Only this folder was too much: the server still answers about the others.
+    let too_much: LspPoolKey = (folder_uri(repo), "memory".to_string());
+    if let Some(reason) = known_broken(&pool_key).or_else(|| known_broken(&too_much)) {
         return Err(reason);
     }
     let src = fs::read_to_string(file_abs).map_err(|e| e.to_string())?;
     ensure_lsp_reaper_started();
+    let _using = Using::wait(&pool_key, deadline * (FIRST_ANSWER_TIMES + 1))
+        .ok_or("the language server is busy with another question; ask again in a while")?;
+    // It may have been found broken while this one waited.
+    if let Some(reason) = known_broken(&pool_key) {
+        return Err(reason);
+    }
 
     let pooled = {
         let mut guard = lsp_pool().lock().map_err(|e| e.to_string())?;
@@ -656,12 +870,41 @@ fn try_external_lsp_query(
         guard.remove(&pool_key)
     };
     let reused = pooled.is_some();
+    // Both would want the memory that there is for one.
+    let is_new = pooled
+        .as_ref()
+        .is_none_or(|s| !s.folders.contains(&folder_uri(repo)));
+    if is_new
+        && group == "rs"
+        && exo_core::admission::free_ram_mb() < AMPLE_RAM_MB
+        && !HeavyTaskLock::is_currently_free()
+    {
+        if let Some(sess) = pooled {
+            return_to_pool(pool_key, sess);
+        }
+        return Err(
+            "a build is using the memory that rust-analyzer needs to start; ask again when it ends"
+                .to_string(),
+        );
+    }
     let mut sess = match pooled {
         Some(s) => s,
         None => spawn_lsp_session(repo, ext, deadline).inspect_err(|reason| {
             mark_broken(&pool_key, reason);
         })?,
     };
+
+    let mut settling = !reused && sess.srv_name == "rust-analyzer";
+    if sess.folders.insert(folder_uri(repo)) {
+        let added = json!([{ "uri": path_to_file_uri(repo), "name": "worktree" }]);
+        sess.send(json!({
+            "jsonrpc": "2.0",
+            "method": "workspace/didChangeWorkspaceFolders",
+            "params": { "event": { "added": added, "removed": [] } }
+        }));
+        settling = true;
+        sess.has_answered = false;
+    }
 
     let file_uri = path_to_file_uri(file_abs);
     let lang_id = match ext {
@@ -673,52 +916,50 @@ fn try_external_lsp_query(
         "py" => "python",
         _ => "plaintext",
     };
-    let version = sess.opened_docs.entry(file_uri.clone()).or_insert(0);
-    *version = version.saturating_add(1);
-    let version = *version;
-    if version > 1 {
-        sess.send(json!({
-            "jsonrpc": "2.0",
-            "method": "textDocument/didChange",
-            "params": {
-                "textDocument": { "uri": file_uri, "version": version },
-                "contentChanges": [{ "text": src }]
-            }
-        }));
-    } else {
-        sess.send(json!({
-            "jsonrpc": "2.0",
-            "method": "textDocument/didOpen",
-            "params": {
-                "textDocument": {
-                    "uri": file_uri,
-                    "languageId": lang_id,
-                    "version": version,
-                    "text": src
-                }
-            }
-        }));
-    }
+    sess.sync_docs(&file_uri, file_abs, lang_id, src);
 
     let engine = format!(
         "lsp:{}:{}",
         sess.srv_name,
         if reused { "warm" } else { "cold" }
     );
-    let until = Instant::now() + deadline;
+    let is_first = sess.srv_name == "rust-analyzer" && !sess.has_answered;
+    let limit = if is_first {
+        deadline * FIRST_ANSWER_TIMES
+    } else {
+        deadline
+    };
+    let until = Instant::now() + limit;
     // Before it has read the project, rust-analyzer answers "nothing" as if it were the truth.
-    let settle = if !reused && sess.srv_name == "rust-analyzer" {
+    let settle = if settling {
         Duration::from_millis(1_500)
     } else {
         Duration::ZERO
     };
     let answer = sess
         .wait_ready(settle, until)
-        .and_then(|()| sess.run(opts, &file_uri, until));
+        .and_then(|()| sess.run(opts, &file_uri, until))
+        .and_then(|found| {
+            // The list has the declaration that was asked about, so an empty one is of a server
+            // that has not read that file yet, and not of something that nobody uses.
+            let is_empty = found.is_null() || found.as_array().is_some_and(Vec::is_empty);
+            let is_ready = sess.quiescent == Some(true);
+            match opts.op.as_str() {
+                "references" if is_empty && is_ready => Err(LspWait::Refused(
+                    "that file is not part of any crate it knows".to_string(),
+                )),
+                "references" if is_empty => Err(LspWait::Indexing),
+                op if is_empty && is_first && !is_ready && op != "diagnostics" => {
+                    Err(LspWait::Indexing)
+                }
+                _ => Ok(found),
+            }
+        });
     let srv = sess.srv_name.clone();
     match answer {
         Ok(result) => {
             sess.timeouts = 0;
+            sess.has_answered = true;
             return_to_pool(pool_key, sess);
             Ok((engine, result))
         }
@@ -733,6 +974,12 @@ fn try_external_lsp_query(
                 "{srv} is still indexing the project; ask again in a while"
             ))
         }
+        Err(LspWait::Memory(free)) => {
+            let reason = format!("{srv} was stopped because only {free} MB of memory were left");
+            mark_broken(&too_much, &reason);
+            sess.shutdown();
+            Err(reason)
+        }
         Err(LspWait::Closed) => {
             // A crash says nothing about the next start, which has its own startup check.
             sess.shutdown();
@@ -740,10 +987,7 @@ fn try_external_lsp_query(
         }
         Err(LspWait::Deadline) => {
             let op = &opts.op;
-            let reason = format!(
-                "{srv} did not answer {op} within {} ms",
-                deadline.as_millis()
-            );
+            let reason = format!("{srv} did not answer {op} within {} ms", limit.as_millis());
             sess.timeouts += 1;
             // One slow answer may be indexing; two in a row are treated as a hung server.
             if sess.timeouts >= 2 {
@@ -1106,7 +1350,7 @@ pub fn query_symbolic_lsp(
     let useful = op == "diagnostics" || (op != "symbols" && asked.line.is_some());
     if opts.prefer_external_lsp && useful {
         let deadline = env_deadline("TOTALCONTROLLER_LSP_TIMEOUT_MS", LSP_REQUEST_DEADLINE_MS);
-        match try_external_lsp_query(repo, &abs, &ext, &asked, deadline) {
+        match crate::lsp_host::ask(repo, &abs, &ext, &asked, deadline) {
             Ok((engine, raw)) => {
                 return Ok(LspQueryReport {
                     ok: true,
@@ -1182,7 +1426,8 @@ mod tests {
         assert_eq!(lang_group_for_ext("tsx"), "ts");
         assert_eq!(lang_group_for_ext("rs"), "rs");
         assert_eq!(lang_group_for_ext("py"), "py");
-        assert_eq!(lsp_idle_ttl().as_secs(), LSP_SESSION_IDLE_TTL_SECS);
+        let ttl = lsp_idle_ttl().as_secs();
+        assert!([LSP_SESSION_IDLE_TTL_SECS, LSP_AMPLE_TTL_SECS].contains(&ttl));
     }
 
     /// Repo whose local `typescript-language-server` runs the given Node script.

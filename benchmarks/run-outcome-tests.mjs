@@ -198,7 +198,8 @@ try {
   ], { windowsHide: true, encoding: "utf8" });
   const engineRssMb = Math.round((parseFloat(rssCheck.stdout || "0") || 0) * 100) / 100;
   const p7Passed =
-    p7Ocr.data?.returned >= 0 &&
+    // Since v5 the reply is compact and counts `lines`; before, `returned`.
+    (p7Ocr.data?.lines ?? p7Ocr.data?.returned) >= 0 &&
     Boolean(p7Ocr.data?.language) &&
     p7DomOk &&
     p7ClickOk &&
@@ -467,7 +468,7 @@ obj.data.materials.append(mat)
       P4: { coldLocalizeMs: p4ColdMs, warmLocalizeMs: p4WarmMs, speedupX: Math.round((p4ColdMs / Math.max(p4WarmMs, 0.01)) * 10) / 10, affectedTests: p4Loc.data?.result?.affectedTests?.length },
       P5: { createOk: !p5Create.isError, execStdout: p5Exec.data?.stdout, legacyExoAliasOk: !p5Alias.isError },
       P6: { matchStrategy: p6SymEdit.data?.result?.edits?.[0]?.matchStrategy, lspEngine: p6Lsp.data?.engine, lspMs: p6Lsp.data?.elapsedMs, graphEntities: p6Graph.data?.matchedEntities?.length, graphEdges: p6Graph.data?.relatedEdges?.length },
-      P7: { ocrLang: p7Ocr.data?.language, ocrLines: p7Ocr.data?.totalLines, ocrMs: p7Ocr.data?.observeMs, cdpDomOk: p7DomOk, cdpClickOk: p7ClickOk, engineRssMb, ramCapMb: 500 },
+      P7: { ocrLang: p7Ocr.data?.language, ocrLines: p7Ocr.data?.lines ?? p7Ocr.data?.totalLines, ocrMs: p7Ocr.data?.observeMs, cdpDomOk: p7DomOk, cdpClickOk: p7ClickOk, engineRssMb, ramCapMb: 500 },
       P8: {
         badEditRejected: p8BadEdit.isError,
         noDanglingCreatedFile: p8NoDanglingFile,

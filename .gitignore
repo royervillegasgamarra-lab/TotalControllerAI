@@ -19,6 +19,10 @@ evolve/
 loops/
 __pycache__/
 checkpoints/
+/versions/
+/locks/
+/lsp/
+/settings.json
 .mcp-http-token
 *.log
 *.jsonl

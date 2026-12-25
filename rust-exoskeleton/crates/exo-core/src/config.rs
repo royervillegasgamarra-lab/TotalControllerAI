@@ -22,7 +22,10 @@ pub const RAM_GRAPH_LRU_CAP: usize = 6; // Max repos cached in RAM (Arc<ImportGr
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ControlPaths {
+    /// Where the engine is installed: `bin`, `integrations`, its own source.
     pub control_root: PathBuf,
+    /// Where everything it writes goes: memory, checkpoints, captures, loops, results, audit.
+    pub state_root: PathBuf,
     pub bin_dir: PathBuf,
     pub memory_dir: PathBuf,
     pub ast_cache_dir: PathBuf,
@@ -47,6 +50,11 @@ pub struct ExternalToolInventory {
 }
 
 impl ControlPaths {
+    /// Versions of files that were sent to an AI, to answer another day with what changed.
+    pub fn versions_dir(&self) -> PathBuf {
+        self.state_root.join("versions")
+    }
+
     pub fn from_env() -> Self {
         Self {
             read_only: env::var("TOTALCONTROLLER_READONLY").is_ok_and(|v| {
@@ -55,93 +63,105 @@ impl ControlPaths {
                     "" | "0" | "false" | "off" | "no"
                 )
             }),
-            ..Self::locate_root()
+            ..Self::from_roots(install_root(), state_root(&install_root()))
         }
-    }
-
-    fn locate_root() -> Self {
-        if let Ok(root) = env::var("TOTALCONTROLLER_ROOT")
-            && !root.trim().is_empty()
-        {
-            return Self::from_root(PathBuf::from(root.trim()));
-        }
-        if let Ok(exe) = env::current_exe()
-            && let Some(bin_dir) = exe.parent()
-            && bin_dir
-                .file_name()
-                .map(|n| n.eq_ignore_ascii_case("bin"))
-                .unwrap_or(false)
-            && let Some(root) = bin_dir.parent()
-        {
-            return Self::from_root(root.to_path_buf());
-        }
-        Self::from_root(default_platform_data_root())
     }
 
     /// Long tasks with verified closing.
     pub fn loops_dir(&self) -> PathBuf {
-        self.control_root.join("loops")
+        self.state_root.join("loops")
     }
 
     /// Full outputs that did not fit in a reply (see `results`).
     pub fn results_dir(&self) -> PathBuf {
-        self.control_root.join("results")
+        self.state_root.join("results")
     }
 
+    /// Everything under one folder, as tests and sandboxes want it.
     pub fn from_root(root: PathBuf) -> Self {
+        Self::from_roots(root.clone(), root)
+    }
+
+    /// The installation in one folder and what it writes in another.
+    pub fn from_roots(install: PathBuf, state: PathBuf) -> Self {
         let user_home = env::var("USERPROFILE")
             .or_else(|_| env::var("HOME"))
             .map(PathBuf::from)
-            .unwrap_or_else(|_| root.clone());
-        let memory_dir = root.join("memory");
+            .unwrap_or_else(|_| state.clone());
+        let memory_dir = state.join("memory");
         let ast_cache_dir = memory_dir.join("ast-cache");
         Self {
-            bin_dir: root.join("bin"),
-            checkpoints_dir: root.join("checkpoints"),
-            captures_dir: root.join("captures"),
+            bin_dir: install.join("bin"),
+            checkpoints_dir: state.join("checkpoints"),
+            captures_dir: state.join("captures"),
             workspaces_file: memory_dir.join("workspaces.json"),
             lessons_file: memory_dir.join("lessons.json"),
             telemetry_file: memory_dir.join("six-clock-telemetry.jsonl"),
             ast_cache_dir,
             memory_dir,
-            control_root: root,
+            control_root: install,
+            state_root: state,
             user_home,
             read_only: false,
         }
     }
 }
 
-fn default_platform_data_root() -> PathBuf {
+fn env_dir(key: &str) -> Option<PathBuf> {
+    let raw = env::var(key).ok()?;
+    let dir = raw.trim();
+    (!dir.is_empty()).then(|| PathBuf::from(dir))
+}
+
+/// `TOTALCONTROLLER_ROOT`, the folder above `bin` of this binary, or the usual place.
+fn install_root() -> PathBuf {
+    if let Some(root) = env_dir("TOTALCONTROLLER_ROOT") {
+        return root;
+    }
+    if let Ok(exe) = env::current_exe()
+        && let Some(bin_dir) = exe.parent()
+        && bin_dir
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case("bin"))
+        && let Some(root) = bin_dir.parent()
+    {
+        return root.to_path_buf();
+    }
     #[cfg(windows)]
     {
-        let canonical = PathBuf::from(r"C:\TotalControllerAI");
-        if canonical.is_dir() {
-            return canonical;
-        }
-        if let Ok(local_app_data) = env::var("LOCALAPPDATA")
-            && !local_app_data.trim().is_empty()
-        {
-            return PathBuf::from(local_app_data.trim()).join("TotalControllerAI");
-        }
-        canonical
+        PathBuf::from(r"C:\TotalControllerAI")
     }
     #[cfg(not(windows))]
     {
-        if let Ok(xdg) = env::var("XDG_DATA_HOME")
-            && !xdg.trim().is_empty()
-        {
-            return PathBuf::from(xdg.trim()).join("totalcontrollerai");
-        }
-        if let Ok(home) = env::var("HOME")
-            && !home.trim().is_empty()
-        {
-            return PathBuf::from(home.trim())
-                .join(".local")
-                .join("share")
-                .join("totalcontrollerai");
-        }
-        env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+        user_data_root()
     }
+}
+
+/// `TOTALCONTROLLER_STATE_DIR`, or the folder of the installation, where the memory and the
+/// checkpoints have always been: an update must find them.
+///
+/// Never `%LOCALAPPDATA%` by itself: Windows gives each packaged app (Claude, Codex) a private
+/// copy of what its processes write there, and all the sessions have to see the same state.
+fn state_root(install: &Path) -> PathBuf {
+    env_dir("TOTALCONTROLLER_STATE_DIR").unwrap_or_else(|| install.to_path_buf())
+}
+
+#[cfg(not(windows))]
+fn user_data_root() -> PathBuf {
+    if let Ok(xdg) = env::var("XDG_DATA_HOME")
+        && !xdg.trim().is_empty()
+    {
+        return PathBuf::from(xdg.trim()).join("totalcontrollerai");
+    }
+    if let Ok(home) = env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        return PathBuf::from(home.trim())
+            .join(".local")
+            .join("share")
+            .join("totalcontrollerai");
+    }
+    env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
 /// Locates an executable via explicit environment overrides (`TOTALCONTROLLER_*_BIN` / `EXO_*_BIN`),
@@ -373,6 +393,40 @@ pub fn prune_captures(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn state_lives_apart_from_the_installation() {
+        let paths = ControlPaths::from_roots("install".into(), "state".into());
+        assert_eq!(paths.bin_dir, Path::new("install").join("bin"));
+        for dir in [
+            &paths.memory_dir,
+            &paths.ast_cache_dir,
+            &paths.checkpoints_dir,
+            &paths.captures_dir,
+            &paths.workspaces_file,
+            &paths.lessons_file,
+            &paths.telemetry_file,
+            &paths.loops_dir(),
+            &paths.results_dir(),
+        ] {
+            assert!(dir.starts_with("state"), "{}", dir.display());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn without_being_told_the_state_is_with_the_installation_and_packaged_apps_share_it() {
+        if env_dir("TOTALCONTROLLER_STATE_DIR").is_some() {
+            return;
+        }
+        let state = state_root(Path::new(r"C:\TotalControllerAI"));
+        assert_eq!(state, Path::new(r"C:\TotalControllerAI"));
+        // What a packaged app writes under these is redirected to a copy of its own.
+        for key in ["LOCALAPPDATA", "APPDATA"] {
+            let private = env::var(key).expect(key);
+            assert!(!state.starts_with(&private), "{key}");
+        }
+    }
 
     #[test]
     fn hard_invariants_match_monte_carlo_bounds() {

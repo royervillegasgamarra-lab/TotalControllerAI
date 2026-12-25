@@ -23,6 +23,8 @@ pub enum Phase {
     Evolve,
     /// Nothing goes on until the user answers.
     Waiting,
+    /// Nothing goes on until another build or test run ends.
+    Queued,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,6 +45,8 @@ pub struct TaskContext {
 }
 
 thread_local! {
+    // It is const already: with rust-src installed, clippy looks inside the macro and does not see it.
+    #[allow(clippy::missing_const_for_thread_local)]
     static CURRENT: RefCell<Option<TaskContext>> = const { RefCell::new(None) };
 }
 

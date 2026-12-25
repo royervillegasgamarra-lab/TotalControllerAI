@@ -24,10 +24,10 @@ use crate::graph::{
 };
 use crate::oracles::{
     BenchOracleOptions, DEFAULT_FALSIFY_SEED, DEFAULT_ORACLE_TIMEOUT_MS, FalsifyOracleOptions,
-    MutationOracleOptions, run_bench_oracle, run_cmd_with_timeout, run_falsify_oracle,
+    MutationOracleOptions, cargo_jobs, run_bench_oracle, run_cmd_with_timeout, run_falsify_oracle,
     run_mutation_oracle,
 };
-use crate::parser::is_supported_js_ts;
+use crate::parser::{SKIP_DIR_NAMES, is_supported_js_ts};
 
 const DEFAULT_VERIFY_STEP_TIMEOUT_MS: u64 = 90_000;
 
@@ -76,6 +76,8 @@ pub struct VerifyOptions {
     pub check_types: bool,
     /// Every test of the project instead of the ones the changes can affect.
     pub all_tests: bool,
+    /// Whoever calls asked for the affected tests in words: `auto_tests` alone may be a default.
+    pub tests_requested: bool,
     /// Does not run the tests when a cheaper check has already failed.
     pub stop_early: bool,
     pub ast_cache_dir: Option<PathBuf>,
@@ -84,6 +86,13 @@ pub struct VerifyOptions {
     pub target_expr: Option<String>,
     pub iterations: Option<usize>,
     pub max_mutants: Option<usize>,
+}
+
+impl VerifyOptions {
+    /// Whether tests were asked for, so that running none is a failure.
+    pub fn wants_tests(&self) -> bool {
+        self.tests_requested || self.all_tests || !self.tests.is_empty()
+    }
 }
 
 /// Tests a run reported. Zero passed and zero failed means that nothing was tested.
@@ -107,6 +116,16 @@ fn count_libtest(out: &str) -> TestCount {
         sum.passed += suite.passed;
         sum.failed += suite.failed;
         sum.ignored += suite.ignored;
+    }
+    // A suite that was stopped halfway has no summary, but its tests did run.
+    let open = out.rfind("test result: ").map_or(out, |at| &out[at..]);
+    for line in open.lines().filter(|l| l.starts_with("test ")) {
+        match line.rsplit(" ... ").next() {
+            Some("ok") => sum.passed += 1,
+            Some("FAILED") => sum.failed += 1,
+            Some(said) if said.starts_with("ignored") => sum.ignored += 1,
+            _ => {}
+        }
     }
     sum
 }
@@ -136,6 +155,9 @@ fn count_words(line: &str) -> TestCount {
 #[serde(rename_all = "camelCase")]
 pub struct VerifyStepResult {
     pub step: String,
+    /// The project inside the workspace that this step checked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
     pub ok: bool,
     pub exit_code: i32,
     pub ms: u64,
@@ -169,6 +191,9 @@ pub struct VerifyReport {
     pub kind: String,
     pub repo: String,
     pub ok: bool,
+    /// `zero_tests_executed`: tests were asked for and none was run.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<&'static str>,
     pub degraded_for_ram: bool,
     pub free_ram_mb: u64,
     pub lock_wait_ms: u64,
@@ -186,6 +211,43 @@ impl VerifyReport {
         self.steps
             .iter()
             .any(|s| s.tests.is_some_and(|t| t.passed + t.failed > 0))
+    }
+
+    /// Tests of all the steps.
+    pub fn count(&self) -> TestCount {
+        let mut sum = TestCount::default();
+        for t in self.steps.iter().filter_map(|s| s.tests) {
+            sum.passed += t.passed;
+            sum.failed += t.failed;
+            sum.ignored += t.ignored;
+        }
+        sum
+    }
+
+    /// The first thing that went wrong, with its place.
+    pub fn first_failure(&self) -> String {
+        let Some(step) = self.steps.iter().find(|s| !s.ok) else {
+            return "the check failed without saying why".to_string();
+        };
+        let found = step.diagnostics.as_deref().unwrap_or_default();
+        match found.first() {
+            Some(d) => {
+                let place = match (&d.file, d.line) {
+                    (Some(file), Some(line)) => format!(" {file}:{line}"),
+                    (Some(file), None) => format!(" {file}"),
+                    _ => String::new(),
+                };
+                let code = d.test.as_deref().or(d.code.as_deref()).unwrap_or("");
+                format!("{}{place} {code}: {}", step.step, d.message)
+            }
+            None => format!("{}: {}", step.step, step.failure_brief()),
+        }
+    }
+
+    /// Nothing failed; it is only that no test was run.
+    pub fn only_lacks_tests(&self) -> bool {
+        self.reason == Some(ZERO_TESTS)
+            && self.steps.iter().all(|s| s.ok || s.step == TESTS_EXECUTED)
     }
 }
 
@@ -317,7 +379,7 @@ fn run_step_cmd(program: &Path, args: &[String], cwd: &Path) -> CmdRun {
     run_step_cmd_timeout(program, args, cwd, verify_step_timeout_ms())
 }
 
-fn resolve_node_exe() -> PathBuf {
+pub(crate) fn resolve_node_exe() -> PathBuf {
     if let Some(found) = exo_core::config::find_tool_binary(
         &["TOTALCONTROLLER_NODE_BIN", "NODE_BIN"],
         &["node.exe", "node"],
@@ -337,7 +399,7 @@ fn resolve_node_exe() -> PathBuf {
     PathBuf::from("node")
 }
 
-fn resolve_python_exe(repo: &Path) -> PathBuf {
+pub(crate) fn resolve_python_exe(repo: &Path) -> PathBuf {
     let venv_py = repo.join(".venv").join("Scripts").join("python.exe");
     if venv_py.is_file() {
         venv_py
@@ -346,7 +408,7 @@ fn resolve_python_exe(repo: &Path) -> PathBuf {
     }
 }
 
-fn resolve_cargo_exe() -> PathBuf {
+pub(crate) fn resolve_cargo_exe() -> PathBuf {
     if let Ok(home) = std::env::var("USERPROFILE") {
         let p = PathBuf::from(home)
             .join(".cargo")
@@ -534,16 +596,10 @@ fn run_plain_js_tests(repo: &Path, node: &Path, suites: &[String]) -> Option<Ver
         let step = named("jest", &r, count.map(count_words).unwrap_or_default());
         return Some(step.with_failure(&r, Vec::new()));
     }
-    let uses_node =
-        |rel: &str| fs::read_to_string(repo.join(rel)).is_ok_and(|t| t.contains("node:test"));
-    let mut files: Vec<String> = suites.iter().filter(|s| uses_node(s)).cloned().collect();
+    let own = suites.iter().filter(|s| uses_node_test(repo, s));
+    let mut files: Vec<String> = own.cloned().collect();
     if suites.is_empty() {
-        files = crate::parser::walk_code_files(repo)
-            .iter()
-            .filter_map(|p| p.strip_prefix(repo).ok().map(normalize_rel_path))
-            .filter(|rel| is_test_rel(rel) && uses_node(rel))
-            .take(200)
-            .collect();
+        files = node_test_files(repo);
     }
     if files.is_empty() {
         return None;
@@ -696,6 +752,7 @@ fn run_rust_verify(
     }
     if !opts.skip_lint && !degraded_for_ram {
         let mut args = vec!["clippy".to_string()];
+        args.extend(cargo_jobs());
         if crate_list.is_empty() {
             args.push("--workspace".to_string());
         } else {
@@ -725,6 +782,7 @@ fn run_rust_verify(
     }
     if opts.skip_lint && opts.check_types && !degraded_for_ram {
         let mut args = vec!["check".to_string(), "--all-targets".to_string()];
+        args.extend(cargo_jobs());
         if crate_list.is_empty() {
             args.push("--workspace".to_string());
         }
@@ -749,6 +807,7 @@ fn run_rust_verify(
     {
         // Without `--no-fail-fast` cargo stops at the first failing binary and hides the rest.
         let mut args = vec!["test".to_string(), "--no-fail-fast".to_string()];
+        args.extend(cargo_jobs());
         if crate_list.is_empty() || opts.all_tests {
             args.push("--workspace".to_string());
         } else {
@@ -778,6 +837,490 @@ fn run_rust_verify(
                 ..Default::default()
             }
             .with_failure(&r, found),
+        );
+    }
+}
+
+/// Tests were asked for and none was run.
+pub const ZERO_TESTS: &str = "zero_tests_executed";
+/// The step that says so.
+const TESTS_EXECUTED: &str = "tests-executed";
+
+/// What was asked for has to happen: a run that proves nothing is not a good one.
+fn zero_tests(
+    opts: &VerifyOptions,
+    degraded_for_ram: bool,
+    free_ram_mb: u64,
+    steps: &mut Vec<VerifyStepResult>,
+) -> Option<&'static str> {
+    let mut sum = TestCount::default();
+    for t in steps.iter().filter_map(|s| s.tests) {
+        sum.passed += t.passed;
+        sum.failed += t.failed;
+        sum.ignored += t.ignored;
+    }
+    if !opts.wants_tests() || sum.ran() > 0 {
+        return None;
+    }
+    // When something else failed, that is what has to be read first.
+    if steps.iter().all(|s| s.ok) {
+        let why = if degraded_for_ram {
+            format!("only {free_ram_mb} MB of memory are free, so they were left out")
+        } else if sum.ignored > 0 {
+            format!("the {} that match are ignored", sum.ignored)
+        } else if !opts.tests.is_empty() {
+            format!("none matches {}", opts.tests.join(", "))
+        } else if opts.all_tests {
+            "the project has none".to_string()
+        } else {
+            "none covers the files that changed".to_string()
+        };
+        steps.push(VerifyStepResult {
+            step: TESTS_EXECUTED.to_string(),
+            ok: false,
+            exit_code: -3,
+            // No diagnostics: this is not a test that failed.
+            detail: Some(format!(
+                "{ZERO_TESTS}: no test ran, so nothing was proved; {why}"
+            )),
+            ..Default::default()
+        });
+    }
+    Some(ZERO_TESTS)
+}
+
+/// A project inside a folder that is not one itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Part {
+    /// From the root, with `/`.
+    rel: String,
+    rust: bool,
+}
+
+const MANIFESTS: [&str; 3] = ["Cargo.toml", "package.json", "pyproject.toml"];
+
+/// The projects inside `repo`, up to three folders down, when `repo` has no manifest of its own.
+/// What is inside one of them belongs to it.
+fn sub_workspaces(repo: &Path, kind: &str) -> Vec<Part> {
+    if kind.starts_with("python") || MANIFESTS.iter().any(|m| repo.join(m).is_file()) {
+        return Vec::new();
+    }
+    let walker = ignore::WalkBuilder::new(repo)
+        .max_depth(Some(4))
+        .filter_entry(|entry| {
+            let name = entry.file_name().to_string_lossy();
+            let test_data = ["fixtures", "testdata", "venv"];
+            let skipped = SKIP_DIR_NAMES.iter().chain(&test_data);
+            !entry.file_type().is_some_and(|t| t.is_dir())
+                || entry.depth() == 0
+                || !skipped
+                    .into_iter()
+                    .any(|skip| name.eq_ignore_ascii_case(skip))
+        })
+        .build();
+    let mut dirs: Vec<PathBuf> = walker
+        .flatten()
+        .filter(|e| MANIFESTS.iter().any(|m| e.file_name() == *m) && e.path().is_file())
+        .filter_map(|e| e.path().parent().map(Path::to_path_buf))
+        .collect();
+    dirs.sort();
+    dirs.dedup();
+    let mut found: Vec<PathBuf> = Vec::new();
+    for dir in dirs {
+        // Sorted by component: the outer folder always comes first.
+        if !found.iter().any(|outer| dir.starts_with(outer)) {
+            found.push(dir);
+        }
+    }
+    found
+        .iter()
+        .filter_map(|dir| {
+            Some(Part {
+                rel: normalize_rel_path(dir.strip_prefix(repo).ok()?),
+                rust: dir.join("Cargo.toml").is_file() && !dir.join("pyproject.toml").is_file(),
+            })
+        })
+        .collect()
+}
+
+/// `path` as seen from inside `part`.
+fn inside<'a>(part: &Part, path: &'a str) -> Option<&'a str> {
+    path.strip_prefix(part.rel.as_str())?.strip_prefix('/')
+}
+
+/// What `test`, a name or a path, is called inside `part`, if it can be there.
+fn test_inside(repo: &Path, part: &Part, only: bool, test: &str) -> Option<String> {
+    let path = normalize_rel_path(Path::new(test.trim()));
+    if let Some(own) = inside(part, &path) {
+        return Some(own.to_string());
+    }
+    if repo.join(&path).exists() {
+        return None;
+    }
+    let here = repo.join(&part.rel).join(&path).exists();
+    let is_file =
+        path.contains('/') || is_supported_js_ts(Path::new(&path)) || path.ends_with(".py");
+    // A name is a filter for cargo; the other runners take files.
+    (here || only || (part.rust && !is_file)).then(|| test.trim().to_string())
+}
+
+struct Engines<'a> {
+    workspace: &'a Workspace,
+    opts: &'a VerifyOptions,
+    degraded_for_ram: bool,
+}
+
+impl Engines<'_> {
+    /// The checks of the project in `repo`, whatever it is written in.
+    fn engine(
+        &self,
+        repo: &Path,
+        kind: &str,
+        opts: &VerifyOptions,
+        target_files: &[String],
+        steps: &mut Vec<VerifyStepResult>,
+    ) {
+        let low_ram = self.degraded_for_ram;
+        if kind.starts_with("python") || repo.join("pyproject.toml").is_file() {
+            run_python_verify(self.workspace, repo, opts, target_files, low_ram, steps);
+        } else if kind.starts_with("rust") || repo.join("Cargo.toml").is_file() {
+            run_rust_verify(repo, opts, target_files, low_ram, steps);
+        } else {
+            run_js_verify(self.workspace, repo, opts, target_files, low_ram, steps);
+        }
+    }
+
+    /// The checks of the projects inside `repo` that what changed belongs to, or of all of them
+    /// when nothing tells which.
+    fn parts(
+        &self,
+        repo: &Path,
+        parts: &[Part],
+        target_files: &[String],
+        steps: &mut Vec<VerifyStepResult>,
+    ) {
+        let opts = self.opts;
+        let own_files = |part: &Part| -> Vec<String> {
+            let own = target_files.iter().filter_map(|f| inside(part, f));
+            own.map(ToString::to_string).collect()
+        };
+        let own_tests = |part: &Part| -> Vec<String> {
+            let own = |t: &String| test_inside(repo, part, parts.len() == 1, t);
+            opts.tests.iter().filter_map(own).collect()
+        };
+        let touched = parts.iter().any(|p| !own_files(p).is_empty());
+        // Without a clue of where, the tests that were asked for may be anywhere.
+        let anywhere = target_files.is_empty() || (!touched && opts.wants_tests());
+        for part in parts {
+            let (files, tests) = (own_files(part), own_tests(part));
+            let mut own = VerifyOptions {
+                files: files.clone(),
+                tests,
+                ..opts.clone()
+            };
+            if !opts.tests.is_empty() && own.tests.is_empty() {
+                // They are somewhere else; here, only the rest of the checks.
+                own.auto_tests = false;
+                own.target_expr = None;
+            }
+            let has_tests = opts.all_tests || !own.tests.is_empty();
+            if files.is_empty() && !anywhere && !has_tests {
+                continue;
+            }
+            if files.is_empty() && !target_files.is_empty() {
+                // Nothing changed here: its tests are enough.
+                own.skip_format = true;
+                own.skip_lint = true;
+                own.skip_tsc = true;
+                own.check_types = false;
+            }
+            let from = steps.len();
+            self.engine(&repo.join(&part.rel), "", &own, &files, steps);
+            for step in &mut steps[from..] {
+                step.workspace = Some(part.rel.clone());
+                for file in step.diagnostics.iter_mut().flatten() {
+                    if let Some(file) = &mut file.file
+                        && !Path::new(&*file).is_absolute()
+                    {
+                        *file = format!("{}/{file}", part.rel);
+                    }
+                }
+            }
+        }
+
+        // What is in none of them: loose scripts, and the rules of the whole project.
+        let loose = |f: &String| !parts.iter().any(|p| inside(p, f).is_some());
+        let files: Vec<String> = target_files.iter().filter(|f| loose(f)).cloned().collect();
+        let mut own = VerifyOptions {
+            files: files.clone(),
+            tests: opts.tests.clone(),
+            all_tests: false,
+            ..opts.clone()
+        };
+        let is_loose_file = |t: &String| {
+            let path = normalize_rel_path(Path::new(t.trim()));
+            loose(&path) && repo.join(path).is_file()
+        };
+        own.tests.retain(is_loose_file);
+        own.auto_tests &= opts.tests.is_empty();
+        if opts.all_tests {
+            own.tests = node_test_files(repo).into_iter().filter(loose).collect();
+        }
+        run_js_verify(
+            self.workspace,
+            repo,
+            &own,
+            &files,
+            self.degraded_for_ram,
+            steps,
+        );
+    }
+}
+
+/// Files with tests for the runner that comes with Node.
+fn node_test_files(repo: &Path) -> Vec<String> {
+    crate::parser::walk_code_files(repo)
+        .iter()
+        .filter_map(|p| p.strip_prefix(repo).ok().map(normalize_rel_path))
+        .filter(|rel| is_test_rel(rel) && uses_node_test(repo, rel))
+        .take(200)
+        .collect()
+}
+
+fn uses_node_test(repo: &Path, rel: &str) -> bool {
+    fs::read_to_string(repo.join(rel)).is_ok_and(|t| t.contains("node:test"))
+}
+
+/// JavaScript and TypeScript, and what any folder may have: its architecture script.
+fn run_js_verify(
+    workspace: &Workspace,
+    repo: &Path,
+    opts: &VerifyOptions,
+    target_files: &[String],
+    degraded_for_ram: bool,
+    steps: &mut Vec<VerifyStepResult>,
+) {
+    let node_bin = resolve_node_exe();
+    let code_files: Vec<String> = target_files
+        .iter()
+        .filter(|f| is_supported_js_ts(Path::new(f)))
+        .cloned()
+        .collect();
+
+    // Build cached AST graph AT MOST ONCE for both boundary validation & auto_tests!
+    let cached_graph = if !code_files.is_empty() && (!opts.skip_arch || opts.auto_tests) {
+        let t_graph = Instant::now();
+        let g = build_import_graph_cached(repo, opts.ast_cache_dir.as_deref());
+        let violations = detect_boundary_violations(&g, Some(&code_files));
+        steps.push(VerifyStepResult {
+            step: "client-server-boundary".to_string(),
+            ok: violations.is_empty(),
+            exit_code: if violations.is_empty() { 0 } else { 1 },
+            ms: t_graph.elapsed().as_millis() as u64,
+            files_checked: Some(code_files.len()),
+            error_count: Some(violations.len()),
+            summary: (!violations.is_empty()).then_some(violations),
+            ..Default::default()
+        });
+        Some(g)
+    } else {
+        None
+    };
+
+    // Prettier check / write
+    if !opts.skip_format
+        && !code_files.is_empty()
+        && let Some(prettier) = resolve_repo_bin(repo, "prettier/bin/prettier.cjs")
+    {
+        let mut args = vec![
+            prettier.to_string_lossy().to_string(),
+            "--ignore-unknown".to_string(),
+            if opts.fix {
+                "--write".to_string()
+            } else {
+                "--check".to_string()
+            },
+        ];
+        args.extend(code_files.iter().cloned());
+        let r = run_step_cmd(&node_bin, &args, repo);
+        steps.push(
+            VerifyStepResult {
+                step: "prettier".to_string(),
+                ok: r.ok,
+                exit_code: r.exit_code,
+                ms: r.ms,
+                files_checked: Some(code_files.len()),
+                ..Default::default()
+            }
+            .with_failure(&r, Vec::new()),
+        );
+    }
+
+    // ESLint --max-warnings 0
+    if !opts.skip_lint
+        && !code_files.is_empty()
+        && let Some(eslint) = resolve_repo_bin(repo, "eslint/bin/eslint.js")
+    {
+        let mut args = vec![
+            eslint.to_string_lossy().to_string(),
+            "--max-warnings".to_string(),
+            "0".to_string(),
+        ];
+        args.extend(code_files.iter().cloned());
+        let r = run_step_cmd(&node_bin, &args, repo);
+        steps.push(
+            VerifyStepResult {
+                step: "eslint".to_string(),
+                ok: r.ok,
+                exit_code: r.exit_code,
+                ms: r.ms,
+                files_checked: Some(code_files.len()),
+                ..Default::default()
+            }
+            .with_failure(&r, parse_eslint(&r.stdout)),
+        );
+    }
+
+    // Architecture boundaries script
+    if !opts.skip_arch
+        && let Some(inv) = &workspace.invariants
+        && let Some(arch_rel) = &inv.arch_script
+        && repo.join(arch_rel).is_file()
+    {
+        let r = run_step_cmd(&node_bin, std::slice::from_ref(arch_rel), repo);
+        let last_line = r
+            .stdout
+            .lines()
+            .last()
+            .map(|s| vec![s.to_string()])
+            .unwrap_or_default();
+        steps.push(
+            VerifyStepResult {
+                step: "architecture".to_string(),
+                ok: r.ok,
+                exit_code: r.exit_code,
+                ms: r.ms,
+                summary: Some(last_line),
+                ..Default::default()
+            }
+            .with_failure(&r, Vec::new()),
+        );
+    }
+
+    // TypeScript compiler check (`tsc --noEmit`), skipped automatically if RAM degraded
+    if !opts.skip_tsc
+        && !degraded_for_ram
+        && repo.join("tsconfig.json").is_file()
+        && let Some(tsc) = resolve_repo_bin(repo, "typescript/bin/tsc")
+    {
+        let args = vec![tsc.to_string_lossy().to_string(), "--noEmit".to_string()];
+        let r = run_step_cmd(&node_bin, &args, repo);
+        steps.push(
+            VerifyStepResult {
+                step: "tsc".to_string(),
+                ok: r.ok,
+                exit_code: r.exit_code,
+                ms: r.ms,
+                error_count: r.ok.then_some(0),
+                ..Default::default()
+            }
+            .with_failure(&r, parse_tsc(&r.combined())),
+        );
+    }
+
+    // Targeted Vitest inferred from the single cached import graph
+    let mut test_suites: Vec<String> = opts
+        .tests
+        .iter()
+        .map(|t| normalize_rel_path(Path::new(t.trim())))
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    if test_suites.is_empty() && opts.auto_tests && !opts.all_tests && !code_files.is_empty() {
+        let mut inferred = BTreeSet::new();
+        for f in &code_files {
+            if is_test_rel(f) {
+                inferred.insert(f.clone());
+            } else if let Some(ref g) = cached_graph {
+                let (direct, trans) = collect_transitive_tests(g, f);
+                for t in direct.into_iter().chain(trans.into_iter().take(4)) {
+                    inferred.insert(t);
+                }
+            }
+        }
+        test_suites = inferred.into_iter().take(12).collect();
+    }
+
+    if (!test_suites.is_empty() || opts.all_tests)
+        && !degraded_for_ram
+        && !stop_here(opts, steps)
+        && resolve_repo_bin(repo, "vitest/vitest.mjs").is_none()
+    {
+        steps.extend(run_plain_js_tests(repo, &node_bin, &test_suites));
+    } else if (!test_suites.is_empty() || opts.all_tests)
+        && !degraded_for_ram
+        && !stop_here(opts, steps)
+        && let Some(vitest) = resolve_repo_bin(repo, "vitest/vitest.mjs")
+    {
+        let mut args = vec![vitest.to_string_lossy().to_string(), "run".to_string()];
+        args.extend(test_suites.iter().cloned());
+        let r = run_step_cmd(&node_bin, &args, repo);
+        let raw = if r.stdout.is_empty() {
+            &r.stderr
+        } else {
+            &r.stdout
+        };
+        let tail_lines: Vec<String> = raw
+            .lines()
+            .rev()
+            .take(12)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .map(ToString::to_string)
+            .collect();
+        steps.push(
+            VerifyStepResult {
+                step: "vitest".to_string(),
+                ok: r.ok,
+                exit_code: r.exit_code,
+                ms: r.ms,
+                suites: (!test_suites.is_empty()).then_some(test_suites),
+                tests: strip_ansi(raw)
+                    .lines()
+                    .rev()
+                    .find(|l| l.trim_start().starts_with("Tests "))
+                    .map(count_words),
+                summary: Some(tail_lines),
+                ..Default::default()
+            }
+            .with_failure(&r, parse_vitest(&r.combined())),
+        );
+    }
+
+    if opts.readiness
+        && !degraded_for_ram
+        && let Some(inv) = &workspace.invariants
+        && let Some(readiness_rel) = &inv.readiness_script
+        && repo.join(readiness_rel).is_file()
+    {
+        let r = run_step_cmd(&node_bin, std::slice::from_ref(readiness_rel), repo);
+        let badges: Vec<String> = r
+            .stdout
+            .lines()
+            .filter(|l| l.contains("[PASS]") || l.contains("[FAIL]"))
+            .map(|l| l.trim().to_string())
+            .collect();
+        steps.push(
+            VerifyStepResult {
+                step: "readiness".to_string(),
+                ok: r.ok,
+                exit_code: r.exit_code,
+                ms: r.ms,
+                summary: Some(badges),
+                ..Default::default()
+            }
+            .with_failure(&r, Vec::new()),
         );
     }
 }
@@ -951,6 +1494,7 @@ fn run_verify_steps(workspace: &Workspace, opts: &VerifyOptions) -> VerifyReport
             kind: workspace.kind.clone(),
             repo: workspace.path.clone(),
             ok,
+            reason: None,
             degraded_for_ram: ram.mode != RamAdmissionMode::AdmitFull,
             free_ram_mb: ram.free_ram_mb,
             lock_wait_ms: 0,
@@ -962,9 +1506,38 @@ fn run_verify_steps(workspace: &Workspace, opts: &VerifyOptions) -> VerifyReport
         };
     }
 
-    // 1. OS-wide Named Kernel Mutex (prevents concurrent OOM thrashing on 8 GB PC)
-    let lock = HeavyTaskLock::acquire(60_000);
-    let lock_wait_ms = lock.as_ref().map(|g| g.wait_ms).unwrap_or(0);
+    // 1. The turn among all the sessions. Without it nothing is run: two builds at once are what
+    // the queue is for.
+    let lock = match HeavyTaskLock::acquire_patiently() {
+        Ok(lock) => lock,
+        Err(err) => {
+            return VerifyReport {
+                workspace: workspace.id.clone(),
+                profile: profile_str,
+                kind: workspace.kind.clone(),
+                repo: workspace.path.clone(),
+                ok: false,
+                reason: opts.wants_tests().then_some(ZERO_TESTS),
+                degraded_for_ram: false,
+                free_ram_mb: check_ram_admission(0).free_ram_mb,
+                lock_wait_ms: started_all.elapsed().as_millis() as u64,
+                total_ms: started_all.elapsed().as_millis() as u64,
+                env_local_sha256: sha256_file(&repo.join(".env.local")),
+                target_files: opts.files.clone(),
+                steps: vec![VerifyStepResult {
+                    step: "ram-admission-queue".to_string(),
+                    ok: false,
+                    exit_code: -2,
+                    ms: started_all.elapsed().as_millis() as u64,
+                    error_count: Some(1),
+                    detail: Some(err.to_string()),
+                    ..Default::default()
+                }],
+                oracle: None,
+            };
+        }
+    };
+    let lock_wait_ms = lock.wait_ms;
 
     // 2. Fast RAM Admission Check (< 1 ms)
     let ram = check_ram_admission(580);
@@ -975,6 +1548,7 @@ fn run_verify_steps(workspace: &Workspace, opts: &VerifyOptions) -> VerifyReport
             kind: workspace.kind.clone(),
             repo: workspace.path.clone(),
             ok: false,
+            reason: opts.wants_tests().then_some(ZERO_TESTS),
             degraded_for_ram: true,
             free_ram_mb: ram.free_ram_mb,
             lock_wait_ms,
@@ -1058,243 +1632,18 @@ fn run_verify_steps(workspace: &Workspace, opts: &VerifyOptions) -> VerifyReport
         );
     }
 
-    // Dispatch polymorphic engine verification
-    if workspace.kind.starts_with("python") || repo.join("pyproject.toml").is_file() {
-        run_python_verify(
-            workspace,
-            repo,
-            opts,
-            &target_files,
-            degraded_for_ram,
-            &mut steps,
-        );
-    } else if workspace.kind.starts_with("rust") || repo.join("Cargo.toml").is_file() {
-        run_rust_verify(repo, opts, &target_files, degraded_for_ram, &mut steps);
+    let parts = sub_workspaces(repo, &workspace.kind);
+    let run = Engines {
+        workspace,
+        opts,
+        degraded_for_ram,
+    };
+    if parts.is_empty() {
+        run.engine(repo, &workspace.kind, opts, &target_files, &mut steps);
     } else {
-        let node_bin = resolve_node_exe();
-        let code_files: Vec<String> = target_files
-            .iter()
-            .filter(|f| is_supported_js_ts(Path::new(f)))
-            .cloned()
-            .collect();
-
-        // Build cached AST graph AT MOST ONCE for both boundary validation & auto_tests!
-        let cached_graph = if !code_files.is_empty() && (!opts.skip_arch || opts.auto_tests) {
-            let t_graph = Instant::now();
-            let g = build_import_graph_cached(repo, opts.ast_cache_dir.as_deref());
-            let violations = detect_boundary_violations(&g, Some(&code_files));
-            steps.push(VerifyStepResult {
-                step: "client-server-boundary".to_string(),
-                ok: violations.is_empty(),
-                exit_code: if violations.is_empty() { 0 } else { 1 },
-                ms: t_graph.elapsed().as_millis() as u64,
-                files_checked: Some(code_files.len()),
-                error_count: Some(violations.len()),
-                summary: (!violations.is_empty()).then_some(violations),
-                ..Default::default()
-            });
-            Some(g)
-        } else {
-            None
-        };
-
-        // Prettier check / write
-        if !opts.skip_format
-            && !code_files.is_empty()
-            && let Some(prettier) = resolve_repo_bin(repo, "prettier/bin/prettier.cjs")
-        {
-            let mut args = vec![
-                prettier.to_string_lossy().to_string(),
-                "--ignore-unknown".to_string(),
-                if opts.fix {
-                    "--write".to_string()
-                } else {
-                    "--check".to_string()
-                },
-            ];
-            args.extend(code_files.iter().cloned());
-            let r = run_step_cmd(&node_bin, &args, repo);
-            steps.push(
-                VerifyStepResult {
-                    step: "prettier".to_string(),
-                    ok: r.ok,
-                    exit_code: r.exit_code,
-                    ms: r.ms,
-                    files_checked: Some(code_files.len()),
-                    ..Default::default()
-                }
-                .with_failure(&r, Vec::new()),
-            );
-        }
-
-        // ESLint --max-warnings 0
-        if !opts.skip_lint
-            && !code_files.is_empty()
-            && let Some(eslint) = resolve_repo_bin(repo, "eslint/bin/eslint.js")
-        {
-            let mut args = vec![
-                eslint.to_string_lossy().to_string(),
-                "--max-warnings".to_string(),
-                "0".to_string(),
-            ];
-            args.extend(code_files.iter().cloned());
-            let r = run_step_cmd(&node_bin, &args, repo);
-            steps.push(
-                VerifyStepResult {
-                    step: "eslint".to_string(),
-                    ok: r.ok,
-                    exit_code: r.exit_code,
-                    ms: r.ms,
-                    files_checked: Some(code_files.len()),
-                    ..Default::default()
-                }
-                .with_failure(&r, parse_eslint(&r.stdout)),
-            );
-        }
-
-        // Architecture boundaries script
-        if !opts.skip_arch
-            && let Some(inv) = &workspace.invariants
-            && let Some(arch_rel) = &inv.arch_script
-            && repo.join(arch_rel).is_file()
-        {
-            let r = run_step_cmd(&node_bin, std::slice::from_ref(arch_rel), repo);
-            let last_line = r
-                .stdout
-                .lines()
-                .last()
-                .map(|s| vec![s.to_string()])
-                .unwrap_or_default();
-            steps.push(
-                VerifyStepResult {
-                    step: "architecture".to_string(),
-                    ok: r.ok,
-                    exit_code: r.exit_code,
-                    ms: r.ms,
-                    summary: Some(last_line),
-                    ..Default::default()
-                }
-                .with_failure(&r, Vec::new()),
-            );
-        }
-
-        // TypeScript compiler check (`tsc --noEmit`), skipped automatically if RAM degraded
-        if !opts.skip_tsc
-            && !degraded_for_ram
-            && repo.join("tsconfig.json").is_file()
-            && let Some(tsc) = resolve_repo_bin(repo, "typescript/bin/tsc")
-        {
-            let args = vec![tsc.to_string_lossy().to_string(), "--noEmit".to_string()];
-            let r = run_step_cmd(&node_bin, &args, repo);
-            steps.push(
-                VerifyStepResult {
-                    step: "tsc".to_string(),
-                    ok: r.ok,
-                    exit_code: r.exit_code,
-                    ms: r.ms,
-                    error_count: r.ok.then_some(0),
-                    ..Default::default()
-                }
-                .with_failure(&r, parse_tsc(&r.combined())),
-            );
-        }
-
-        // Targeted Vitest inferred from the single cached import graph
-        let mut test_suites: Vec<String> = opts
-            .tests
-            .iter()
-            .map(|t| normalize_rel_path(Path::new(t.trim())))
-            .filter(|t| !t.is_empty())
-            .collect();
-
-        if test_suites.is_empty() && opts.auto_tests && !opts.all_tests && !code_files.is_empty() {
-            let mut inferred = BTreeSet::new();
-            for f in &code_files {
-                if is_test_rel(f) {
-                    inferred.insert(f.clone());
-                } else if let Some(ref g) = cached_graph {
-                    let (direct, trans) = collect_transitive_tests(g, f);
-                    for t in direct.into_iter().chain(trans.into_iter().take(4)) {
-                        inferred.insert(t);
-                    }
-                }
-            }
-            test_suites = inferred.into_iter().take(12).collect();
-        }
-
-        if (!test_suites.is_empty() || opts.all_tests)
-            && !degraded_for_ram
-            && !stop_here(opts, &steps)
-            && resolve_repo_bin(repo, "vitest/vitest.mjs").is_none()
-        {
-            steps.extend(run_plain_js_tests(repo, &node_bin, &test_suites));
-        } else if (!test_suites.is_empty() || opts.all_tests)
-            && !degraded_for_ram
-            && !stop_here(opts, &steps)
-            && let Some(vitest) = resolve_repo_bin(repo, "vitest/vitest.mjs")
-        {
-            let mut args = vec![vitest.to_string_lossy().to_string(), "run".to_string()];
-            args.extend(test_suites.iter().cloned());
-            let r = run_step_cmd(&node_bin, &args, repo);
-            let raw = if r.stdout.is_empty() {
-                &r.stderr
-            } else {
-                &r.stdout
-            };
-            let tail_lines: Vec<String> = raw
-                .lines()
-                .rev()
-                .take(12)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .map(ToString::to_string)
-                .collect();
-            steps.push(
-                VerifyStepResult {
-                    step: "vitest".to_string(),
-                    ok: r.ok,
-                    exit_code: r.exit_code,
-                    ms: r.ms,
-                    suites: (!test_suites.is_empty()).then_some(test_suites),
-                    tests: strip_ansi(raw)
-                        .lines()
-                        .rev()
-                        .find(|l| l.trim_start().starts_with("Tests "))
-                        .map(count_words),
-                    summary: Some(tail_lines),
-                    ..Default::default()
-                }
-                .with_failure(&r, parse_vitest(&r.combined())),
-            );
-        }
-
-        if opts.readiness
-            && !degraded_for_ram
-            && let Some(inv) = &workspace.invariants
-            && let Some(readiness_rel) = &inv.readiness_script
-            && repo.join(readiness_rel).is_file()
-        {
-            let r = run_step_cmd(&node_bin, std::slice::from_ref(readiness_rel), repo);
-            let badges: Vec<String> = r
-                .stdout
-                .lines()
-                .filter(|l| l.contains("[PASS]") || l.contains("[FAIL]"))
-                .map(|l| l.trim().to_string())
-                .collect();
-            steps.push(
-                VerifyStepResult {
-                    step: "readiness".to_string(),
-                    ok: r.ok,
-                    exit_code: r.exit_code,
-                    ms: r.ms,
-                    summary: Some(badges),
-                    ..Default::default()
-                }
-                .with_failure(&r, Vec::new()),
-            );
-        }
+        run.parts(repo, &parts, &target_files, &mut steps);
     }
+    let reason = zero_tests(opts, degraded_for_ram, ram.free_ram_mb, &mut steps);
 
     drop(lock);
     let all_ok = steps.iter().all(|s| s.ok);
@@ -1304,6 +1653,7 @@ fn run_verify_steps(workspace: &Workspace, opts: &VerifyOptions) -> VerifyReport
         kind: workspace.kind.clone(),
         repo: workspace.path.clone(),
         ok: all_ok,
+        reason,
         degraded_for_ram,
         free_ram_mb: ram.free_ram_mb,
         lock_wait_ms,
@@ -1312,5 +1662,195 @@ fn run_verify_steps(workspace: &Workspace, opts: &VerifyOptions) -> VerifyReport
         target_files,
         steps,
         oracle: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use exo_core::workspaces::resolve_workspace;
+
+    /// A folder that is not a project, with files inside.
+    fn folder(tag: &str, files: &[(&str, &str)]) -> (Workspace, PathBuf) {
+        let root = std::env::temp_dir().join(format!("tca_verify_{tag}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let repo = root.join("repo");
+        for (rel, text) in files {
+            let path = repo.join(rel);
+            fs::create_dir_all(path.parent().expect("parent")).expect("dir");
+            fs::write(path, text).expect("file");
+        }
+        let paths = ControlPaths::from_root(root.join("control"));
+        let ws = resolve_workspace(&paths, Some(&repo.to_string_lossy())).expect("ws");
+        (ws, root)
+    }
+
+    const MANIFEST: &str =
+        "[package]\nname = \"inner\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n";
+    const LIB: &str = "pub fn one() -> u8 {\n    1\n}\n\n#[test]\nfn one_is_one() {\n    assert_eq!(one(), 1);\n}\n";
+
+    fn only_tests() -> VerifyOptions {
+        VerifyOptions {
+            skip_format: true,
+            skip_lint: true,
+            skip_tsc: true,
+            skip_arch: true,
+            ..VerifyOptions::default()
+        }
+    }
+
+    #[test]
+    fn projects_are_found_only_below_a_folder_that_is_not_one() {
+        let (ws, root) = folder(
+            "find",
+            &[
+                ("engine/Cargo.toml", MANIFEST),
+                ("engine/crates/a/Cargo.toml", MANIFEST),
+                ("engine-ui/package.json", "{}"),
+                ("apps/web/package.json", "{}"),
+                ("apps/web/node_modules/x/package.json", "{}"),
+                ("a/b/c/d/package.json", "{}"),
+                ("tests/fixtures/x/Cargo.toml", MANIFEST),
+            ],
+        );
+        let repo = Path::new(&ws.path);
+        let names = |found: Vec<Part>| -> Vec<(String, bool)> {
+            found.into_iter().map(|p| (p.rel, p.rust)).collect()
+        };
+        let wanted = [("apps/web", false), ("engine", true), ("engine-ui", false)];
+        assert_eq!(
+            names(sub_workspaces(repo, "folder")),
+            wanted.map(|(rel, rust)| (rel.to_string(), rust))
+        );
+        fs::write(repo.join("package.json"), "{}").expect("manifest");
+        assert!(sub_workspaces(repo, "node").is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_test_goes_to_the_project_that_can_have_it() {
+        let (ws, root) = folder(
+            "names",
+            &[
+                ("engine/Cargo.toml", MANIFEST),
+                ("web/package.json", "{}"),
+                ("web/src/a.test.ts", ""),
+            ],
+        );
+        let repo = Path::new(&ws.path);
+        let parts = sub_workspaces(repo, "folder");
+        let ask = |test: &str| -> Vec<Option<String>> {
+            let own = |p| test_inside(repo, p, false, test);
+            parts.iter().map(own).collect()
+        };
+        let some = |t: &str| Some(t.to_string());
+        assert_eq!(ask("one_is_one"), [some("one_is_one"), None]);
+        assert_eq!(ask("web/src/a.test.ts"), [None, some("src/a.test.ts")]);
+        assert_eq!(ask("src/a.test.ts"), [None, some("src/a.test.ts")]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_tests_of_an_inner_project_run_and_its_failures_have_the_whole_path() {
+        let (ws, root) = folder(
+            "inner",
+            &[("engine/Cargo.toml", MANIFEST), ("engine/src/lib.rs", LIB)],
+        );
+        let all = VerifyOptions {
+            all_tests: true,
+            ..only_tests()
+        };
+        let report = run_verify_pipeline(&ws, &all);
+        assert!(report.ok && report.tested(), "{report:?}");
+        assert_eq!(report.reason, None);
+        let step = report
+            .steps
+            .iter()
+            .find(|s| s.step == "cargo-test")
+            .expect("step");
+        assert_eq!(step.workspace.as_deref(), Some("engine"));
+        assert_eq!(step.tests.map(|t| t.passed), Some(1));
+
+        let lib = Path::new(&ws.path).join("engine/src/lib.rs");
+        fs::write(lib, LIB.replace("    1\n", "    2\n")).expect("break");
+        let report = run_verify_pipeline(&ws, &all);
+        let found = report.steps.iter().find_map(|s| s.diagnostics.as_ref());
+        assert!(!report.ok && report.reason.is_none(), "{report:?}");
+        assert_eq!(
+            found.and_then(|d| d[0].file.as_deref()),
+            Some("engine/src/lib.rs"),
+            "{report:?}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tests_are_counted_even_when_the_suite_was_stopped() {
+        let whole = "test a ... ok\ntest b ... FAILED\n\ntest result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.1s\n";
+        let count = |out: &str| {
+            let t = count_libtest(out);
+            (t.passed, t.failed, t.ignored)
+        };
+        assert_eq!(count(whole), (1, 1, 0));
+        let cut = format!("{whole}\nrunning 3 tests\ntest c ... ok\ntest d ... ignored, slow\n");
+        assert_eq!(count(&cut), (2, 1, 1));
+        assert_eq!(count("test c ... ok\n"), (1, 0, 0));
+        assert_eq!(count(""), (0, 0, 0));
+    }
+
+    #[test]
+    fn asking_for_tests_and_running_none_is_a_failure() {
+        let (ws, root) = folder(
+            "zero",
+            &[("engine/Cargo.toml", MANIFEST), ("engine/src/lib.rs", LIB)],
+        );
+        let named = VerifyOptions {
+            tests: vec!["no_such_test".to_string()],
+            ..only_tests()
+        };
+        let report = run_verify_pipeline(&ws, &named);
+        assert!(!report.ok, "{report:?}");
+        assert_eq!(report.reason, Some("zero_tests_executed"));
+        assert!(report.only_lacks_tests());
+        let last = report.steps.last().expect("step");
+        assert!(last.diagnostics.is_none());
+        assert!(last.failure_brief().contains("no_such_test"), "{last:?}");
+
+        // A folder with nothing to run, asked in each of the three ways, and not asked.
+        let (empty, other) = folder("empty", &[("notes.md", "x")]);
+        for opts in [
+            VerifyOptions {
+                all_tests: true,
+                ..only_tests()
+            },
+            VerifyOptions {
+                auto_tests: true,
+                tests_requested: true,
+                ..only_tests()
+            },
+            VerifyOptions {
+                tests: vec!["a.test.js".to_string()],
+                ..only_tests()
+            },
+        ] {
+            let report = run_verify_pipeline(&empty, &opts);
+            assert_eq!(
+                (report.ok, report.reason),
+                (false, Some(ZERO_TESTS)),
+                "{opts:?}"
+            );
+        }
+        let auto = VerifyOptions {
+            auto_tests: true,
+            ..only_tests()
+        };
+        assert!(run_verify_pipeline(&empty, &auto).ok);
+
+        // Tests left out for lack of memory were not run either.
+        let mut steps = Vec::new();
+        assert_eq!(zero_tests(&named, true, 400, &mut steps), Some(ZERO_TESTS));
+        assert!(steps[0].failure_brief().contains("400 MB"), "{steps:?}");
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&other);
     }
 }

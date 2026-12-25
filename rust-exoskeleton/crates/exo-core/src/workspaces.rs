@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::ControlPaths;
 use crate::governance::PolicyTier;
-use crate::{ExoError, Result};
+use crate::{ExoError, Result, shelf};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -125,8 +125,26 @@ struct AdhocWorkspaceCacheEntry {
     cached_at: Instant,
     clean_path: String,
     norm_lower: String,
+    /// The project that a worktree is of, whose rules are also the ones of the worktree.
+    project: Option<String>,
     id: String,
     kind: String,
+}
+
+/// A worktree of a registered project: its rules, in another folder.
+fn adopted(
+    items: &[Workspace],
+    norm_paths: &[String],
+    project: Option<&str>,
+    folder: &str,
+) -> Option<Workspace> {
+    let at = norm_paths
+        .iter()
+        .position(|n| Some(n.as_str()) == project)?;
+    let mut found = items[at].clone();
+    found.path = folder.to_string();
+    found.policy_tier = found.policy_tier.effective_for_env();
+    Some(found)
 }
 
 fn workspace_cache() -> &'static Mutex<Option<WorkspaceStoreCache>> {
@@ -162,8 +180,8 @@ fn load_store_with_norms(paths: &ControlPaths) -> Result<(Vec<Workspace>, Vec<St
         {
             return Ok((cached.items.clone(), cached.norm_paths.clone()));
         }
-        let raw = fs::read_to_string(&paths.workspaces_file)?;
-        let items: Vec<Workspace> = serde_json::from_str(&raw)?;
+        let items: Vec<Workspace> =
+            shelf::read(&paths.workspaces_file)?.unwrap_or_else(|| default_workspaces(paths));
         let norm_paths: Vec<String> = items
             .iter()
             .map(|w| normalize_abs_lower(Path::new(&w.path)).1)
@@ -194,9 +212,7 @@ fn load_store(paths: &ControlPaths) -> Result<Vec<Workspace>> {
 }
 
 fn save_store(paths: &ControlPaths, items: &[Workspace]) -> Result<()> {
-    fs::create_dir_all(&paths.memory_dir)?;
-    let raw = serde_json::to_string_pretty(items)?;
-    fs::write(&paths.workspaces_file, raw)?;
+    shelf::write(&paths.workspaces_file, items)?;
     let norm_paths: Vec<String> = items
         .iter()
         .map(|w| normalize_abs_lower(Path::new(&w.path)).1)
@@ -270,6 +286,28 @@ fn is_env_readonly_path(norm_lower: &str) -> bool {
         .any(|prefix| norm_lower == prefix || norm_lower.starts_with(&format!("{prefix}\\")))
 }
 
+/// The project that a folder is part of, the same one for the project and for its worktrees. What
+/// an AI learns in its private copy is about the project.
+pub fn main_folder(path: &Path) -> PathBuf {
+    let found = path.ancestors().find_map(|root| {
+        // In a worktree, `.git` is a file that says `gitdir: <project>/.git/worktrees/<name>`.
+        let raw = fs::read_to_string(root.join(".git")).ok()?;
+        let git = PathBuf::from(raw.strip_prefix("gitdir:")?.trim());
+        let worktrees = git.parent()?;
+        if !worktrees.ends_with(".git/worktrees") {
+            return None;
+        }
+        let rest = path.strip_prefix(root).ok()?;
+        Some(worktrees.parent()?.parent()?.join(rest))
+    });
+    found.unwrap_or_else(|| path.to_path_buf())
+}
+
+/// Name of a project to write down, whatever way its folder was written.
+pub fn project_key(path: &Path) -> String {
+    crate::place::norm(&crate::place::real(&main_folder(path)))
+}
+
 pub fn resolve_workspace(paths: &ControlPaths, name_or_path: Option<&str>) -> Result<Workspace> {
     let (items, norm_paths) = load_store_with_norms(paths)?;
     let Some(query) = name_or_path.map(str::trim).filter(|s| !s.is_empty()) else {
@@ -300,7 +338,11 @@ pub fn resolve_workspace(paths: &ControlPaths, name_or_path: Option<&str>) -> Re
             found.policy_tier = found.policy_tier.effective_for_env();
             return Ok(found);
         }
-        let base_tier = if is_env_readonly_path(&hit.norm_lower) {
+        let project = hit.project.as_deref();
+        if let Some(found) = adopted(&items, &norm_paths, project, &hit.clean_path) {
+            return Ok(found);
+        }
+        let base_tier = if is_env_readonly_path(project.unwrap_or(&hit.norm_lower)) {
             PolicyTier::ReadOnlyCleanRoom
         } else {
             PolicyTier::GuardedTransactional
@@ -325,7 +367,9 @@ pub fn resolve_workspace(paths: &ControlPaths, name_or_path: Option<&str>) -> Re
     }
 
     let abs = PathBuf::from(&clean_path);
-    let id = abs
+    let main = main_folder(&abs);
+    let project = (main != abs).then(|| normalize_abs_lower(&main).1);
+    let id = main
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "adhoc".to_string());
@@ -340,12 +384,16 @@ pub fn resolve_workspace(paths: &ControlPaths, name_or_path: Option<&str>) -> Re
                 cached_at: Instant::now(),
                 clean_path: clean_path.clone(),
                 norm_lower: norm.clone(),
+                project: project.clone(),
                 id: id.clone(),
                 kind: kind.clone(),
             },
         );
     }
-    let base_tier = if is_env_readonly_path(&norm) {
+    if let Some(found) = adopted(&items, &norm_paths, project.as_deref(), &clean_path) {
+        return Ok(found);
+    }
+    let base_tier = if is_env_readonly_path(project.as_deref().unwrap_or(&norm)) {
         PolicyTier::ReadOnlyCleanRoom
     } else {
         PolicyTier::GuardedTransactional
@@ -376,6 +424,7 @@ pub fn register_workspace(
             "register_workspace requires non-empty id and path".to_string(),
         ));
     }
+    let _own = shelf::hold(&paths.memory_dir)?;
     let mut items = load_store(paths)?;
     let existing_invariants = items
         .iter()
@@ -481,6 +530,19 @@ mod tests {
         let resolved = resolve_workspace(&paths, Some("sample-cleanroom")).expect("resolve");
         assert_eq!(resolved.kind, "rust-workspace");
         assert_eq!(resolved.policy_tier, PolicyTier::ReadOnlyCleanRoom);
+
+        // Another folder, the same project: a worktree does not get around its rules.
+        let tree = std::env::temp_dir().join(format!("tca_ws_tree_{}", std::process::id()));
+        fs::create_dir_all(&tree).expect("tree");
+        let git = tmp.join(".git/worktrees/agent-a");
+        fs::write(tree.join(".git"), format!("gitdir: {}\n", git.display())).expect(".git");
+        for _ in 0..2 {
+            let own = resolve_workspace(&paths, Some(&tree.to_string_lossy())).expect("tree");
+            assert_eq!(own.id, "sample-cleanroom");
+            assert_eq!(own.policy_tier, PolicyTier::ReadOnlyCleanRoom);
+            assert!(own.path.contains("tca_ws_tree"), "{}", own.path);
+        }
+        let _ = fs::remove_dir_all(&tree);
         let _ = fs::remove_dir_all(&tmp);
     }
 }
