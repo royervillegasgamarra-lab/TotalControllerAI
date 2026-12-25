@@ -492,7 +492,7 @@ dependencies = [
 
 [[package]]
 name = "exo-code"
-version = "4.0.0"
+version = "5.0.0"
 dependencies = [
  "chrono",
  "exo-core",
@@ -513,7 +513,7 @@ dependencies = [
 
 [[package]]
 name = "exo-core"
-version = "4.0.0"
+version = "5.0.0"
 dependencies = [
  "chrono",
  "serde",
@@ -524,7 +524,7 @@ dependencies = [
 
 [[package]]
 name = "exo-desktop"
-version = "4.0.0"
+version = "5.0.0"
 dependencies = [
  "ab_glyph",
  "chrono",
@@ -541,19 +541,20 @@ dependencies = [
 
 [[package]]
 name = "exo-mcp"
-version = "4.0.0"
+version = "5.0.0"
 dependencies = [
  "exo-code",
  "exo-core",
  "exo-desktop",
  "exo-system",
+ "image",
  "serde",
  "serde_json",
 ]
 
 [[package]]
 name = "exo-system"
-version = "4.0.0"
+version = "5.0.0"
 dependencies = [
  "exo-core",
  "libc",

@@ -69,14 +69,13 @@ jobs:
             - **Windows (PowerShell):** `irm https://raw.githubusercontent.com/royervillegasgamarra-lab/TotalControllerAI/main/scripts/install.ps1 | iex`
             - **Linux (x64):** `curl -fsSL https://raw.githubusercontent.com/royervillegasgamarra-lab/TotalControllerAI/main/scripts/install.sh | bash`
 
-            ### Highlights in v4.0.0
-            - **Edit, check and read in one call** (`tca_batch`): what an edit breaks is undone and its errors come back whole; failures that were there before are told apart.
-            - **Half the catalog**: 11.8 KB instead of 24.5 KB, and 6.5 KB with `--profile coding`.
-            - **Work that keeps answering**: progress, immediate cancelling, and several calls at once.
-            - **`tca_loop`**: long tasks that are only closed when the engine's own checks pass.
-            - **Jobs, terminals, files with undo, public pages as text, and a browser that stays connected.** Your permission is asked on your screen before something leaves the computer or cannot be undone.
-            - **Blender**: real viewport, several references, and the scene restored if a script fails. The add-on must be updated.
-            - **Neural Orb**: one for all sessions, with what is being done and its progress. Sound is off by default (`TOTALCONTROLLER_SOUND=1`).
+            ### Highlights in v5.0.0
+            - **A result can be believed**: asking for tests and running none is `ok: false`, and projects inside the folder are found.
+            - **`tca_context_pack`**: what changed, the tests that see it and errors solved before, in 1.8 KB.
+            - **Long calls are never lost**: apps that give up after a minute get `still_running`, and the same call picks up the result.
+            - **Little memory**: heavy work of all the sessions goes in order, and rust-analyzer is shared.
+            - **Neural Orb**: the AI says how it is with `orb: "eureka:pulse:4x faster"` in any call. Hidden, the server takes 0.3 MB of physical memory.
+            - All of it: `docs/V5.md`.
           files: |
             bin/totalcontrollerai.exe
             integrations/blender-addon/tca_live_bridge.py

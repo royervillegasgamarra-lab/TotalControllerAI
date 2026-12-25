@@ -9,7 +9,7 @@ members = [
 ]
 
 [workspace.package]
-version = "4.0.0"
+version = "5.0.0"
 edition = "2024"
 license = "MIT"
 
@@ -62,3 +62,11 @@ lto = "thin"
 codegen-units = 1
 strip = true
 opt-level = 3
+
+# Panics and backtraces keep their lines; without the rest of the debug data, building and linking
+# take less time, memory and disk.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

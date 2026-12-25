@@ -209,7 +209,7 @@ TOTALCONTROLLER_ROOT = "C:\\TotalControllerAI"
 ## 5. Free Offline Voice Push-to-Talk & 3D Neural Orb Preview
 
 ```powershell
-# Preview the 60 FPS 3D golden holographic Neural Orb cycling through all 8 states
+# Preview the 60 FPS 3D golden holographic Neural Orb cycling through all its states
 tca orb-preview --secs 10
 
 # Free offline Windows Speech Push-to-Talk ($0, 0 API keys)
@@ -223,9 +223,14 @@ powershell -ExecutionPolicy Bypass -File C:\TotalControllerAI\integrations\voice
 | Variable | Purpose |
 |---|---|
 | `TOTALCONTROLLER_ROOT` | Data root directory (auto-resolved to binary parent / `%LOCALAPPDATA%\TotalControllerAI` on Windows, `$XDG_DATA_HOME/totalcontrollerai` on Linux) |
+| `TOTALCONTROLLER_STATE_DIR` | Where memory, checkpoints, results and `settings.json` are kept. By default, the data root. It must be a folder that every app sees: Windows gives packaged (MSIX) apps a private copy of `%LOCALAPPDATA%` |
 | `TOTALCONTROLLER_POLICY` | `unrestricted` never asks for permission. Evaluators, rollback, privacy guard and kill-switch stay active, and what is done is still written down |
 | `TOTALCONTROLLER_READONLY_PATHS` | Semicolon-separated list of directories locked as `ReadOnlyCleanRoom` |
 | `TOTALCONTROLLER_ORB` | Set to `0` to disable the 3D Neural Orb overlay |
+| `TOTALCONTROLLER_ORB_MOTION` | `reduced` or `full`. By default, what the system says about animations |
+| `TOTALCONTROLLER_AGENT_NAME` | Name of this AI in the Orb, shown when several sessions share it |
+| `TOTALCONTROLLER_CALL_SECS` | Seconds that this client waits for a tool. A longer call answers `still_running` 30 seconds before |
+| `TOTALCONTROLLER_BUILD_JOBS` | Compiler jobs at the same time. By default, by the memory that is free |
 | `TOTALCONTROLLER_SOUND` | Set to `1` for sounds; off by default |
 | `TOTALCONTROLLER_PROFILE` | Tools offered: `coding`, `3d`, `desktop` or `full` (default). Same as `mcp --profile` |
 | `TOTALCONTROLLER_CONFIRM` | `deny` on machines with nobody in front: what would need your permission is refused without asking. No value says yes |
@@ -234,3 +239,11 @@ powershell -ExecutionPolicy Bypass -File C:\TotalControllerAI\integrations\voice
 | `TOTALCONTROLLER_BLENDER_BIN` | Explicit path to `blender` / `blender.exe` |
 | `TOTALCONTROLLER_RG_BIN` / `TOTALCONTROLLER_AST_GREP_BIN` / `TOTALCONTROLLER_FD_BIN` / `TOTALCONTROLLER_CBM_BIN` | Optional overrides for external CLI tools |
 | `TCA_HTTP_PORT` / `TCA_HTTP_TOKEN` | Override HTTP bridge port or session token |
+
+`settings.json`, in the state folder, is optional and is read in every call:
+
+```json
+{ "ramQueueBelowMb": 1500, "maxHeavyTasks": null, "replyWithinSecs": null }
+```
+
+Below `ramQueueBelowMb` of free memory, builds and tests of every session go one at a time. `replyWithinSecs` is when a long call answers `still_running` (`0` is never; by default 50, and never in Claude Code).
