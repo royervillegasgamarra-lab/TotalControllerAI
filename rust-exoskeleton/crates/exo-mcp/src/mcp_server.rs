@@ -1020,8 +1020,16 @@ mod tests {
         let state = ControlPaths::from_root(s.root.join("ctrl")).state_root;
         std::fs::create_dir_all(&state).expect("state");
         std::fs::write(state.join("settings.json"), r#"{"replyWithinSecs": 2}"#).expect("settings");
-        let work = json!({ "domain": "exec", "shell": "cmd", "timeoutMs": 60000,
-            "command": "echo x>>marks.txt& ping -n 7 127.0.0.1>nul& echo finished" });
+        let (shell, command) = if cfg!(windows) {
+            (
+                "cmd",
+                "echo x>>marks.txt& ping -n 7 127.0.0.1>nul& echo finished",
+            )
+        } else {
+            ("sh", "echo x>>marks.txt; sleep 6; echo finished")
+        };
+        let work = json!({ "domain": "exec", "shell": shell, "timeoutMs": 60000,
+            "command": command });
         let (mut id, mut told) = (1, 0);
         let said = loop {
             let started = Instant::now();
