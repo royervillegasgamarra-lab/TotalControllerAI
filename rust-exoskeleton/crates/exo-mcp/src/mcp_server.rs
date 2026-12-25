@@ -1,4 +1,5 @@
 use std::io::{self, BufRead, BufReader, Write};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -8,15 +9,18 @@ use exo_core::governance::{
     DEFAULT_LLM_BUDGET_BYTES, EXTENDED_LLM_BUDGET_BYTES, enforce_json_budget,
 };
 use exo_core::policy::canonical_tool_name;
-use exo_core::task::{self, TaskContext, TaskEvent};
+use exo_core::settings::Settings;
+use exo_core::task::{self, Phase, TaskContext, TaskEvent};
 use exo_core::trajectories::{
     CallMetrics, error_signature, phase_of, record_mcp_trajectory_and_reflect,
 };
+use exo_core::workspaces::{project_key, resolve_workspace};
 use exo_desktop::overlay::{OrbState, orb_begin_work, state_of};
 use serde_json::{Value, json};
 
-use crate::calls::{claims_for, describe, outcome};
+use crate::calls::{claims_for, describe, in_hand, outcome};
 use crate::catalog::{build_tool_catalog, system2_cognitive_prompt};
+use crate::desk::{Desk, Place, Waiter};
 use crate::handle_mcp_tool_call;
 use crate::lanes::Lanes;
 
@@ -149,6 +153,36 @@ fn failure_text(result: &Value) -> String {
     })
 }
 
+/// The app on the other side, as it calls itself.
+static CLIENT: Mutex<String> = Mutex::new(String::new());
+/// Shorter than the minute that several apps wait for a tool.
+const REPLY_WITHIN: Duration = Duration::from_secs(50);
+
+/// How long this client waits for an answer. Claude Code waits for hours, and asking it to call
+/// again would only cost it tokens.
+pub fn patience(paths: &ControlPaths) -> Option<Duration> {
+    let asked = Settings::load(paths).ok().and_then(|s| s.reply_within_secs);
+    match asked {
+        Some(0) => None,
+        Some(secs) => Some(Duration::from_secs(secs)),
+        None => {
+            // How many seconds this client was told to wait, for whoever configures it.
+            let told = std::env::var("TOTALCONTROLLER_CALL_SECS").ok();
+            if let Some(secs) = told.and_then(|s| s.trim().parse::<u64>().ok()) {
+                return Some(Duration::from_secs(secs.saturating_sub(30).max(20)));
+            }
+            let client = CLIENT.lock().unwrap_or_else(PoisonError::into_inner);
+            (!client.starts_with("claude-code")).then_some(REPLY_WITHIN)
+        }
+    }
+}
+
+/// The name of the client goes to its Orb.
+fn introduce(client: &str) {
+    *CLIENT.lock().unwrap_or_else(PoisonError::into_inner) = client.to_ascii_lowercase();
+    exo_desktop::overlay::orb_set_agent(client);
+}
+
 /// Processes a single JSON-RPC 2.0 request/notification message.
 /// Returns `None` for notifications (no `id` field), per JSON-RPC 2.0 & MCP specification.
 pub fn process_mcp_message(paths: &ControlPaths, msg: &Value) -> Option<Value> {
@@ -160,7 +194,10 @@ pub fn process_mcp_message(paths: &ControlPaths, msg: &Value) -> Option<Value> {
 
     match method {
         "initialize" => {
-            // Keep Neural Orb v3.2 hidden on connect; manifest only when real work starts
+            // The Orb takes the name of its client, and appears with the first call.
+            if let Some(client) = params["clientInfo"]["name"].as_str() {
+                introduce(client);
+            }
             exo_desktop::overlay::orb_play_cue(exo_desktop::overlay::HoloCue::Connect);
             let client_ver = params
                 .get("protocolVersion")
@@ -213,7 +250,7 @@ pub fn process_mcp_message(paths: &ControlPaths, msg: &Value) -> Option<Value> {
                 .unwrap_or_else(|| json!({}));
             let budget = if matches!(
                 canonical_tool_name(name).as_str(),
-                "tca_code_map" | "tca_code_verify" | "tca_batch" | "tca_solve"
+                "tca_code_map" | "tca_code_verify" | "tca_batch" | "tca_solve" | "tca_loop"
             ) {
                 EXTENDED_LLM_BUDGET_BYTES
             } else {
@@ -245,6 +282,12 @@ pub fn process_mcp_message(paths: &ControlPaths, msg: &Value) -> Option<Value> {
             } else {
                 None
             };
+            if let Some(how) = args["orb"].as_str() {
+                exo_desktop::overlay::orb_embody(how);
+            }
+            if let Some(file) = in_hand(&canonical_tool_name(name), &args) {
+                exo_desktop::overlay::orb_set_task(&file);
+            }
             let orb_guard = orb_begin_work(state_of(phase), orb_anchor);
             task::report(phase, label, None);
             let t_call = Instant::now();
@@ -253,7 +296,15 @@ pub fn process_mcp_message(paths: &ControlPaths, msg: &Value) -> Option<Value> {
 
             // Phase 4 MCP Post-Call Middleware (< 0.5 ms): record into O(1) TrajectoryLedger
             // and run zero-LLM Deterministic Micro-Reflector (failure->recovery + macro compilation)
-            let ws_label = args.get("ws").and_then(Value::as_str).unwrap_or("default");
+            // By project and not by folder: what is learned in a worktree is about the project.
+            let ws_label = args["ws"]
+                .as_str()
+                .and_then(|ws| resolve_workspace(paths, Some(ws)).ok())
+                .map_or_else(
+                    || "default".to_string(),
+                    |ws| project_key(Path::new(&ws.path)),
+                );
+            let ws_label = ws_label.as_str();
             let target_hint = args
                 .get("target")
                 .or_else(|| args.get("query"))
@@ -295,8 +346,8 @@ pub fn process_mcp_message(paths: &ControlPaths, msg: &Value) -> Option<Value> {
                 |err| json!({ "ok": false, "tool": name, "error": err.to_string() }),
             );
             // Images travel in their own block, outside the text budget, and also mirror
-            // to `captures/latest_view.b64.txt` (`DATA:<mime>:<b64>`) so text-only MCP hosts
-            // can inspect every Blender render or desktop capture with zero external APIs.
+            // to `captures/latest_view.b64.txt`, with a thumbnail that is read in one call, so
+            // text-only MCP hosts can inspect every render or capture with zero external APIs.
             let inline_img = payload
                 .as_object_mut()
                 .and_then(|obj| obj.remove("__exoInlineImage"))
@@ -304,11 +355,14 @@ pub fn process_mcp_message(paths: &ControlPaths, msg: &Value) -> Option<Value> {
                 .map(|img| {
                     if let (Some(data), Some(mime)) =
                         (img["data"].as_str(), img["mimeType"].as_str())
-                        && let Some(bridge_path) =
+                        && let Some((view, thumb)) =
                             write_vision_bridge(&paths.captures_dir, data, mime)
                         && let Some(obj) = payload.as_object_mut()
                     {
-                        obj.insert("visionBridge".to_string(), json!(bridge_path));
+                        obj.insert("visionBridge".to_string(), json!(view));
+                        if let Some(thumb) = thumb {
+                            obj.insert("visionBridgeThumb".to_string(), json!(thumb));
+                        }
                     }
                     json!({ "type": "image", "data": img["data"], "mimeType": img["mimeType"] })
                 });
@@ -500,6 +554,7 @@ const LEGACY_PROTOCOLS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "
 const META_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
 const META_CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
 const META_SERVER_INFO: &str = "io.modelcontextprotocol/serverInfo";
+const META_CLIENT_INFO: &str = "io.modelcontextprotocol/clientInfo";
 /// The lists only change when the engine is replaced, which starts a new process.
 const LIST_TTL_MS: u64 = 3_600_000;
 
@@ -544,6 +599,13 @@ pub fn answer(paths: &ControlPaths, msg: &Value) -> Option<Value> {
             -32602,
             &format!("Missing or invalid _meta[\"{META_CAPABILITIES}\"]"),
         ));
+    }
+    // Without `initialize`, every request says who sends it. The first one is enough.
+    static KNOWN: AtomicBool = AtomicBool::new(false);
+    if let Some(client) = meta[META_CLIENT_INFO]["name"].as_str()
+        && !KNOWN.swap(true, Ordering::AcqRel)
+    {
+        introduce(client);
     }
 
     let mut reply = match method {
@@ -598,23 +660,29 @@ const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
 fn call_listener<W: Write + Send + 'static>(
     output: &Arc<Output<W>>,
     framing: WireFraming,
-    token: Option<Value>,
+    desk: &Desk<WireFraming>,
+    number: u64,
     cancelled: &Arc<AtomicBool>,
 ) -> Arc<dyn Fn(&TaskEvent) + Send + Sync> {
     let output = Arc::clone(output);
+    let desk = desk.clone();
     let cancelled = Arc::clone(cancelled);
     let sent = Mutex::new((0u64, None::<(Instant, String)>));
     Arc::new(move |event| {
         exo_desktop::overlay::orb_report(event);
-        let Some(token) = token
-            .as_ref()
+        // The request that waits for this call may not be the one that began it.
+        let waiter = desk.doing(number, &event.label);
+        let Some(token) = waiter
+            .and_then(|w| w.token)
             .filter(|_| !cancelled.load(Ordering::Acquire))
         else {
             return;
         };
+        // Nothing follows a wait for a while, so it is never the one that is left out.
+        let is_wait = matches!(event.phase, Phase::Queued | Phase::Waiting);
         let mut sent = sent.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some((at, label)) = &sent.1
-            && (*label == event.label || at.elapsed() < PROGRESS_INTERVAL)
+            && (*label == event.label || (at.elapsed() < PROGRESS_INTERVAL && !is_wait))
         {
             return;
         }
@@ -643,6 +711,8 @@ const EOF_CLEANUP: Duration = Duration::from_secs(5);
 fn serve<R: BufRead, W: Write + Send + 'static>(paths: &ControlPaths, mut reader: R, writer: W) {
     let output = Arc::new(Output(Mutex::new(writer)));
     let lanes = Lanes::default();
+    let desk = Desk::new();
+    answer_late_ones(&desk, &output);
     loop {
         let (msg, framing) = match read_next_rpc_message(&mut reader) {
             Ok(Some(next)) => next,
@@ -659,7 +729,8 @@ fn serve<R: BufRead, W: Write + Send + 'static>(paths: &ControlPaths, mut reader
         };
         let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
         if method == "notifications/cancelled" {
-            lanes.cancel(&msg["params"]["requestId"]);
+            let id = &msg["params"]["requestId"];
+            lanes.cancel(&desk.cancel(id).unwrap_or_else(|| id.clone()));
             continue;
         }
         let params = &msg["params"];
@@ -684,19 +755,40 @@ fn serve<R: BufRead, W: Write + Send + 'static>(paths: &ControlPaths, mut reader
             .get("progressToken")
             .filter(|t| t.is_string() || t.is_number())
             .cloned();
-        let (paths, output) = (paths.clone(), Arc::clone(&output));
+        let waiter = Waiter {
+            id: id.clone(),
+            token,
+            framing,
+            until: patience(paths).map(|limit| Instant::now() + limit),
+        };
+        let tool = match method {
+            "tools/call" => canonical_tool_name(params["name"].as_str().unwrap_or("")),
+            _ => method.to_string(),
+        };
+        let writes = !exo_core::policy::is_read_only_call(&tool, &params["arguments"]);
+        let number = match desk.arrive(&tool, &params["arguments"], writes, waiter) {
+            Place::New(number) => number,
+            Place::Joined => continue,
+            Place::Ready(reply) => {
+                output.send(&reply, framing);
+                continue;
+            }
+        };
+        let (paths, output, desk) = (paths.clone(), Arc::clone(&output), desk.clone());
         lanes.submit(
             id,
             claims,
             Box::new(move |cancelled| {
-                let listener = call_listener(&output, framing, token, &cancelled);
+                let listener = call_listener(&output, framing, &desk, number, &cancelled);
                 let _scope = task::enter(TaskContext {
                     cancelled: Arc::clone(&cancelled),
                     listener: Some(listener),
                 });
                 let reply = answer_safely(&paths, &msg);
-                // A cancelled request gets no answer.
-                if let Some(reply) = reply.filter(|_| !cancelled.load(Ordering::Acquire)) {
+                // A cancelled request is not on the desk any more, and gets no answer.
+                if let Some((reply, framing)) = reply.and_then(|r| desk.finish(number, r))
+                    && !cancelled.load(Ordering::Acquire)
+                {
                     output.send(&reply, framing);
                 }
             }),
@@ -704,6 +796,19 @@ fn serve<R: BufRead, W: Write + Send + 'static>(paths: &ControlPaths, mut reader
     }
     let grace = exo_core::proc::env_deadline("TOTALCONTROLLER_EOF_GRACE_MS", EOF_GRACE_MS);
     lanes.close(grace, EOF_CLEANUP);
+}
+
+/// Tells the calls that take long to come back, while there is a server.
+fn answer_late_ones<W: Write + Send + 'static>(desk: &Desk<WireFraming>, output: &Arc<Output<W>>) {
+    let (desk, output) = (desk.clone(), Arc::clone(output));
+    std::thread::spawn(move || {
+        while desk.is_open() {
+            for (reply, framing) in desk.late(Instant::now()) {
+                output.send(&reply, framing);
+            }
+            desk.sleep();
+        }
+    });
 }
 
 fn answer_safely(paths: &ControlPaths, msg: &Value) -> Option<Value> {
@@ -731,27 +836,66 @@ pub fn run_stdio_server(paths: &ControlPaths) -> exo_core::Result<()> {
     std::panic::set_hook(Box::new(|info| {
         let _ = writeln!(io::stderr(), "[totalcontrollerai panic] {info}");
     }));
+    exo_code::lsp_host::share(&paths.state_root);
     serve(paths, BufReader::new(io::stdin().lock()), io::stdout());
     exo_desktop::overlay::orb_shutdown();
     let _ = exo_code::lsp::shutdown_all_lsp_sessions();
     Ok(())
 }
 
+/// Longest line of a picture written as text: any reader takes it whole.
+const BRIDGE_LINE: usize = 180;
+/// The file of the thumbnail, which has to fit in one read.
+const BRIDGE_THUMB_BYTES: usize = 12 * 1024;
+
+/// `DATA:<mime>:` in the first line and then the base64, in lines of `BRIDGE_LINE`. Joining the
+/// lines gives the picture back.
+fn bridge_text(mime: &str, data_b64: &str) -> String {
+    let mut out = String::with_capacity(data_b64.len() + data_b64.len() / BRIDGE_LINE + 64);
+    out.push_str("DATA:");
+    out.push_str(mime);
+    out.push_str(":\n");
+    let mut rest = data_b64;
+    while !rest.is_empty() {
+        let (line, more) = rest.split_at(rest.floor_char_boundary(BRIDGE_LINE));
+        out.push_str(line);
+        out.push('\n');
+        rest = more;
+    }
+    out
+}
+
+fn replace_file(target: &std::path::Path, body: &str) -> std::io::Result<()> {
+    // Two servers may be writing the same view.
+    let tmp = target.with_extension(format!("{}.tmp", std::process::id()));
+    if std::fs::write(&tmp, body).is_ok() && std::fs::rename(&tmp, target).is_ok() {
+        return Ok(());
+    }
+    let _ = std::fs::remove_file(&tmp);
+    std::fs::write(target, body)
+}
+
+/// Leaves the last picture as text, whole and as a thumbnail. Returns both paths.
 fn write_vision_bridge(
     captures_dir: &std::path::Path,
     data_b64: &str,
     mime: &str,
-) -> Option<String> {
+) -> Option<(String, Option<String>)> {
     std::fs::create_dir_all(captures_dir).ok()?;
-    let target = captures_dir.join("latest_view.b64.txt");
-    let tmp = captures_dir.join("latest_view.b64.tmp");
-    let body = format!("DATA:{mime}:{data_b64}");
-    if std::fs::write(&tmp, &body).is_ok() && std::fs::rename(&tmp, &target).is_ok() {
-        return Some(target.to_string_lossy().to_string());
+    let view = captures_dir.join("latest_view.b64.txt");
+    replace_file(&view, &bridge_text(mime, data_b64)).ok()?;
+
+    let small = captures_dir.join("latest_view_thumb.b64.txt");
+    // Room for the first line and the line breaks.
+    let room = BRIDGE_THUMB_BYTES - BRIDGE_THUMB_BYTES / BRIDGE_LINE - 32;
+    let written = exo_desktop::capture::thumbnail_base64(data_b64, room)
+        .is_some_and(|jpeg| replace_file(&small, &bridge_text("image/jpeg", &jpeg)).is_ok());
+    if !written {
+        // The thumbnail of another picture would be a lie.
+        let _ = std::fs::remove_file(&small);
     }
-    let _ = std::fs::remove_file(&tmp);
-    std::fs::write(&target, &body).ok()?;
-    Some(target.to_string_lossy().to_string())
+    let text = |path: &std::path::Path| path.to_string_lossy().to_string();
+    Some((text(&view), written.then(|| text(&small))))
 }
 
 #[cfg(test)]
@@ -867,6 +1011,38 @@ mod tests {
         } else {
             json!({ "domain": "exec", "command": "sleep 20", "timeoutMs": 60000 })
         }
+    }
+
+    /// As with an app that gives up after a minute, in small.
+    #[test]
+    fn a_call_longer_than_the_client_waits_is_done_once_and_answered_on_return() {
+        let s = Session::new("patience");
+        let state = ControlPaths::from_root(s.root.join("ctrl")).state_root;
+        std::fs::create_dir_all(&state).expect("state");
+        std::fs::write(state.join("settings.json"), r#"{"replyWithinSecs": 2}"#).expect("settings");
+        let work = json!({ "domain": "exec", "shell": "cmd", "timeoutMs": 60000,
+            "command": "echo x>>marks.txt& ping -n 7 127.0.0.1>nul& echo finished" });
+        let (mut id, mut told) = (1, 0);
+        let said = loop {
+            let started = Instant::now();
+            s.call(id, "tca_sys_and_memory", work.clone());
+            let reply = s.reply();
+            assert_eq!(reply["id"], id, "{reply}");
+            assert!(
+                started.elapsed() < Duration::from_secs(4),
+                "{:?}",
+                started.elapsed()
+            );
+            let text = reply["result"]["content"][0]["text"].to_string();
+            if !text.contains("still_running") {
+                break text;
+            }
+            told += 1;
+            id += 1;
+        };
+        assert!(told >= 2 && said.contains("finished"), "{told} {said}");
+        let marks = std::fs::read_to_string(s.root.join("repo/marks.txt")).expect("marks");
+        assert_eq!(marks.lines().count(), 1, "it ran once");
     }
 
     #[test]
@@ -1015,23 +1191,53 @@ mod tests {
     }
 
     #[test]
-    fn vision_bridge_writes_and_overwrites_latest_view() {
-        let dir =
-            std::env::temp_dir().join(format!("tca_vision_bridge_test_{}", std::process::id()));
+    fn vision_bridge_is_read_whole_and_its_thumbnail_in_one_call() {
+        let dir = std::env::temp_dir().join(format!("tca_vision_bridge_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let captures_dir = dir.join("captures");
-        let p1 = write_vision_bridge(&captures_dir, "AAAA", "image/jpeg").expect("bridge path");
-        assert!(p1.ends_with("latest_view.b64.txt"));
-        assert_eq!(
-            std::fs::read_to_string(&p1).expect("read1"),
-            "DATA:image/jpeg:AAAA"
-        );
-        let p2 = write_vision_bridge(&captures_dir, "BBBB", "image/png").expect("bridge path 2");
-        assert_eq!(p1, p2);
-        assert_eq!(
-            std::fs::read_to_string(&p2).expect("read2"),
-            "DATA:image/png:BBBB"
-        );
+        let captures = dir.join("captures");
+        // A picture hard to compress, as a capture would send it.
+        let mut seed = 7u32;
+        let noise = image::RgbaImage::from_fn(1280, 720, |_, _| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let [r, g, b, _] = seed.to_be_bytes();
+            image::Rgba([r, g, b, 255])
+        });
+        let (data, _) =
+            exo_desktop::capture::encode_fast_inline_jpeg(&noise, 1280, 80).expect("jpeg");
+        assert!(data.len() > 100_000);
+
+        let (view, thumb) = write_vision_bridge(&captures, &data, "image/jpeg").expect("bridge");
+        let thumb = thumb.expect("thumbnail");
+        assert!(view.ends_with("latest_view.b64.txt"));
+        assert!(thumb.ends_with("latest_view_thumb.b64.txt"));
+        for path in [&view, &thumb] {
+            let text = std::fs::read_to_string(path).expect("text");
+            assert!(text.starts_with("DATA:image/jpeg:\n"));
+            assert!(text.lines().all(|l| l.len() <= 180));
+        }
+        let text = std::fs::read_to_string(&view).expect("view");
+        let joined: String = text.lines().skip(1).collect();
+        assert_eq!(joined, data);
+
+        // The reader that models use gives the thumbnail whole, at once.
+        let small = std::fs::read_to_string(&thumb).expect("thumb");
+        assert!(small.len() <= 12 * 1024, "{}", small.len());
+        let spec = exo_code::read::ReadSpec {
+            target: thumb.clone(),
+            ..Default::default()
+        };
+        let (read, failed) = exo_code::read::read_many(&dir, None, &[spec]);
+        assert_eq!(failed, 0);
+        for line in small.lines() {
+            assert!(read.contains(line), "a line is missing");
+        }
+
+        // Something that is not a picture leaves no thumbnail of the last one.
+        let (again, none) = write_vision_bridge(&captures, "AAAA", "image/png").expect("bridge");
+        assert_eq!((again, none), (view.clone(), None));
+        assert!(!std::path::Path::new(&thumb).exists());
+        let text = std::fs::read_to_string(&view).expect("view");
+        assert_eq!(text, "DATA:image/png:\nAAAA\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use exo_code::guard::Guard;
-use exo_code::verify::{TestCount, VerifyReport, run_verify_pipeline};
+use exo_code::verify::run_verify_pipeline;
 use exo_core::config::ControlPaths;
 use exo_core::task::{self, Phase};
 use exo_core::workspaces::Workspace;
@@ -308,7 +308,7 @@ fn start(paths: &ControlPaths, ws: &Workspace, args: &Value) -> Result<Value> {
     // How many tests there are now. Their result does not matter: fixing them may be the task.
     task::report(Phase::Test, "Contando los tests de partida", None);
     let opts = checks(&json!({ "check": ["tests:all"] }), paths)?.unwrap_or_default();
-    let tests_seen = count(&run_verify_pipeline(ws, &opts)).ran();
+    let tests_seen = run_verify_pipeline(ws, &opts).count().ran();
     task::check()?;
 
     let mut hasher = DefaultHasher::new();
@@ -345,35 +345,6 @@ fn start(paths: &ControlPaths, ws: &Workspace, args: &Value) -> Result<Value> {
         guard.modules.len()
     ));
     Ok(out)
-}
-
-fn count(report: &VerifyReport) -> TestCount {
-    let mut sum = TestCount::default();
-    for t in report.steps.iter().filter_map(|s| s.tests) {
-        sum.passed += t.passed;
-        sum.failed += t.failed;
-        sum.ignored += t.ignored;
-    }
-    sum
-}
-
-fn first_failure(report: &VerifyReport) -> String {
-    let Some(step) = report.steps.iter().find(|s| !s.ok) else {
-        return "the check failed without saying why".to_string();
-    };
-    let found = step.diagnostics.as_deref().unwrap_or_default();
-    match found.first() {
-        Some(d) => {
-            let place = match (&d.file, d.line) {
-                (Some(file), Some(line)) => format!(" {file}:{line}"),
-                (Some(file), None) => format!(" {file}"),
-                _ => String::new(),
-            };
-            let code = d.test.as_deref().or(d.code.as_deref()).unwrap_or("");
-            format!("{}{place} {code}: {}", step.step, d.message)
-        }
-        None => format!("{}: {}", step.step, step.failure_brief()),
-    }
 }
 
 fn verify(paths: &ControlPaths, ws: &Workspace, state: &mut Loop) -> Result<Value> {
@@ -424,13 +395,13 @@ fn verify(paths: &ControlPaths, ws: &Workspace, state: &mut Loop) -> Result<Valu
             .steps
             .iter()
             .any(|s| !s.ok && s.diagnostics.as_ref().is_some_and(|d| !d.is_empty()));
-        let red = !report.ok && (count(&report).failed > 0 || has_reason);
+        let red = !report.ok && (report.count().failed > 0 || has_reason);
         state.tasks[at].seen_red = red;
         save(paths, state)?;
         let mut out = state.brief();
         out["ok"] = json!(red);
         if !red {
-            out["error"] = json!(if report.ok && count(&report).ran() > 0 {
+            out["error"] = json!(if report.ok && report.count().ran() > 0 {
                 "The new test already passes, so it does not prove the change: make it check what is missing"
             } else {
                 "The new test did not run: check its name"
@@ -440,18 +411,21 @@ fn verify(paths: &ControlPaths, ws: &Workspace, state: &mut Loop) -> Result<Valu
     }
 
     let opts = checks(&json!({ "check": step.check }), paths)?.unwrap_or_default();
-    let wants_tests = opts.auto_tests || opts.all_tests || !opts.tests.is_empty();
+    let wants_tests = opts.wants_tests();
     let whole = opts.all_tests && opts.tests.is_empty();
     let report = run_verify_pipeline(ws, &opts);
     task::check()?;
-    let tests = count(&report);
+    let tests = report.count();
     state.iterations += 1;
     state.nudges = 0;
 
+    // A project that never had tests can still be worked on, and the answer says it has none.
+    let without_tests =
+        report.only_lacks_tests() && state.tests_seen == 0 && step.new_test.is_none();
     let failure = if !broken.is_empty() {
         Some(format!("protected tests: {}", broken.join("; ")))
-    } else if !report.ok {
-        Some(first_failure(&report))
+    } else if !report.ok && !without_tests {
+        Some(report.first_failure())
     } else if wants_tests && tests.ran() == 0 && (state.tests_seen > 0 || step.new_test.is_some()) {
         Some("no test ran, so nothing was proved".to_string())
     } else if whole && tests.ran() < state.tests_seen {
@@ -514,6 +488,10 @@ fn verify(paths: &ControlPaths, ws: &Workspace, state: &mut Loop) -> Result<Valu
     } else {
         out["closed"] = json!(step.id);
         out["tests"] = json!(tests);
+        if without_tests {
+            out["warning"] =
+                json!("zero_tests_executed: this project has no tests, so none proved this");
+        }
     }
     if !restored.is_empty() {
         out["restoredTests"] = json!(restored);
@@ -734,6 +712,38 @@ mod tests {
             "{end}"
         );
         assert!(ask("mine", &talk).is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_project_without_tests_can_end_and_says_that_nothing_was_tested() {
+        let root = std::env::temp_dir().join(format!("tca_loop_none_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let repo = root.join("repo");
+        fs::create_dir_all(repo.join("src")).expect("src");
+        let manifest =
+            "[package]\nname = \"n\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n";
+        fs::write(repo.join("Cargo.toml"), manifest).expect("manifest");
+        let lib = "pub fn one() -> u8 {\n    1\n}\n";
+        fs::write(repo.join("src/lib.rs"), lib).expect("lib");
+        let paths = ControlPaths::from_root(root.clone());
+        let ws = resolve_workspace(&paths, Some(&repo.to_string_lossy())).expect("ws");
+        let run = |args: Value| run_loop(&paths, &ws, &args).expect("loop");
+
+        let begun = run(
+            json!({ "action": "start", "goal": "g", "finalCheck": ["tests:all"],
+            "tasks": [{ "title": "write it", "check": ["types"] }] }),
+        );
+        assert_eq!(begun["testsNow"], 0);
+        let first = run(json!({ "action": "verify" }));
+        assert_eq!(
+            (&first["ok"], &first["warning"]),
+            (&json!(true), &Value::Null)
+        );
+        let end = run(json!({ "action": "verify" }));
+        assert_eq!(end["status"], "done", "{end}");
+        let warning = end["warning"].as_str().unwrap_or_default();
+        assert!(warning.starts_with("zero_tests_executed"), "{end}");
         let _ = fs::remove_dir_all(&root);
     }
 }

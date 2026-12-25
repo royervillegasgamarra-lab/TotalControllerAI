@@ -42,8 +42,9 @@ fn findings(report: &VerifyReport) -> Findings {
             if let Some(test) = &d.test {
                 // A red test is the same red test whatever values it shows this time.
                 let test = test.clone();
+                let place = step.workspace.clone().unwrap_or_default();
                 out.signatures
-                    .push((step.step.clone(), String::new(), test, String::new()));
+                    .push((step.step.clone(), place, test, String::new()));
                 continue;
             }
             out.signatures.push((
@@ -116,6 +117,7 @@ pub fn checks(args: &Value, paths: &ControlPaths) -> Result<Option<VerifyOptions
     let flag = |key: &str, default: bool| args.get(key).and_then(Value::as_bool).unwrap_or(default);
     let mut opts = VerifyOptions {
         auto_tests: flag("autoTests", true),
+        tests_requested: flag("autoTests", false),
         skip_tsc: flag("skipTsc", false),
         stop_early: true,
         ast_cache_dir: Some(paths.ast_cache_dir.clone()),
@@ -130,6 +132,7 @@ pub fn checks(args: &Value, paths: &ControlPaths) -> Result<Option<VerifyOptions
         return Ok(None);
     }
     opts.auto_tests = false;
+    opts.tests_requested = false;
     opts.skip_tsc = true;
     opts.skip_lint = true;
     opts.skip_format = true;
@@ -144,7 +147,10 @@ pub fn checks(args: &Value, paths: &ControlPaths) -> Result<Option<VerifyOptions
             "lint" => opts.skip_lint = false,
             "format" => opts.skip_format = false,
             "arch" => opts.skip_arch = false,
-            "tests" | "tests:affected" => opts.auto_tests = true,
+            "tests" | "tests:affected" => {
+                opts.auto_tests = true;
+                opts.tests_requested = true;
+            }
             "tests:all" => opts.all_tests = true,
             other => match other.strip_prefix("test:").map(str::trim) {
                 Some(name) if !name.is_empty() => opts.tests.push(name.to_string()),
@@ -178,10 +184,18 @@ pub fn brief_verify(report: &VerifyReport) -> Value {
                     format!(": {} passed{ignored}", t.passed)
                 })
                 .unwrap_or_default();
-            json!(format!("{} ok{tests} ({} ms)", step.step, step.ms))
+            let place = step
+                .workspace
+                .as_ref()
+                .map(|w| format!(" in {w}"))
+                .unwrap_or_default();
+            json!(format!("{}{place} ok{tests} ({} ms)", step.step, step.ms))
         })
         .collect();
     let mut out = json!({ "ok": report.ok, "profile": report.profile, "totalMs": report.total_ms, "steps": steps });
+    if let Some(reason) = report.reason {
+        out["reason"] = json!(reason);
+    }
     let has_code = !report.target_files.is_empty();
     if report.ok && has_code && !report.tested() && report.oracle.is_none() {
         out["tests"] = json!("none ran");
@@ -310,7 +324,7 @@ pub fn run_batch(paths: &ControlPaths, ws: &Workspace, args: &Value) -> Result<V
         ));
     }
     if !reads.is_empty() {
-        let (text, failed) = read_many(repo, &reads);
+        let (text, failed) = read_many(repo, Some(&paths.versions_dir()), &reads);
         out["__exoText"] = json!(text);
         if failed > 0 {
             out["readErrors"] = json!(failed);
@@ -364,7 +378,9 @@ fn edit_and_check(paths: &ControlPaths, ws: &Workspace, args: &Value) -> Result<
     let now = findings(&verify);
     // A cancelled check says nothing about the edit, and nobody will read this reply.
     let cancelled = task::is_cancelled();
-    if verify.ok || (keep && !cancelled) {
+    // Nothing broke, but nothing was proved either: the edit stays and the answer is not "ok".
+    let unproven = verify.only_lacks_tests();
+    if verify.ok || ((keep || unproven) && !cancelled) {
         if let Some(state) = state_of(repo) {
             remember(key(&state, &files), now);
         }
@@ -375,6 +391,12 @@ fn edit_and_check(paths: &ControlPaths, ws: &Workspace, args: &Value) -> Result<
             "edit": edit,
             "verify": brief_verify(&verify),
         });
+        if unproven {
+            out["reason"] = json!(verify.reason);
+            out["note"] = json!(
+                "The edit is in place and broke nothing, but no test ran, so it is not proved."
+            );
+        }
         learn(paths, repo, &verify, &files, &mut out);
         return Ok(out);
     }
@@ -540,6 +562,25 @@ mod tests {
                 .contains("    2\n")
         );
         let _ = fs::remove_dir_all(&paths.control_root);
+    }
+
+    #[test]
+    fn an_edit_without_the_tests_that_were_asked_for_stays_but_is_not_ok() {
+        let code = "pub fn a() -> u8 {\n    1\n}\n";
+        let (paths, ws, root) = project("zero", code);
+        let ops = json!([{ "path": "src/lib.rs", "oldText": "    1\n", "newText": "    2\n" }]);
+        let args = json!({ "ops": ops, "check": ["tests"] });
+        let out = run_batch(&paths, &ws, &args).expect("batch");
+        assert_eq!(
+            (&out["ok"], &out["applied"], &out["rolledBack"]),
+            (&json!(false), &json!(true), &json!(false)),
+            "{out}"
+        );
+        assert_eq!(out["reason"], "zero_tests_executed");
+        assert_eq!(out["verify"]["reason"], "zero_tests_executed");
+        let now = fs::read_to_string(Path::new(&ws.path).join("src/lib.rs")).expect("lib");
+        assert!(now.contains("    2\n"));
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
