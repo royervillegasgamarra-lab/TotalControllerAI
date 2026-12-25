@@ -12,7 +12,9 @@ import { join, relative, extname } from "node:path";
 
 const ROOT = process.cwd();
 
-const SKIP_DIRS = new Set([".git", "target", "node_modules", "memory", "captures", "checkpoints", "bin"]);
+const SKIP_DIRS = new Set([".git", "target", "node_modules", "memory", "captures", "checkpoints", "bin",
+  // Also in .gitignore: what the engine writes while it works.
+  "results", "audit", "loops", "evolve", "versions", "locks", "lsp"]);
 const SKIP_FILES = new Set(["Cargo.lock", "config.toml", "privacy-audit.mjs"]);
 const BINARY_EXTS = new Set([".exe", ".dll", ".png", ".jpg", ".jpeg", ".glb", ".blend", ".ico", ".zip"]);
 
