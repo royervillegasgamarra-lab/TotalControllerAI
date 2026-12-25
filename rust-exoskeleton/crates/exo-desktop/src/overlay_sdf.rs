@@ -1,20 +1,18 @@
-//! Neural Orb v3.2 — Auto-Hiding Pure-Rust 3D Holographic Neural-Filament Renderer (`overlay_sdf.rs`).
+//! The picture of the Orb, drawn by the processor without asking for memory: one `144 × 144`
+//! premultiplied frame.
 //!
-//! 100% platform-independent, zero per-frame heap allocations: renders a precomputed 3D JARVIS-style
-//! holographic neural-circuit sphere directly into a fixed `144 × 144 × 4` premultiplied BGRA/RGBA
-//! buffer (82,944 bytes) with:
-//! - Dense geodesic inner neural core + branching dendritic filaments + braided equatorial gyro ring
-//!   + piercing diagonal orbital slash + detached polar holographic crowns.
-//! - **Zero outer red/border circle**: floats purely in open transparent alpha space.
-//! - **Synchronized kinetic energy-wave "hands"**: when working (`work_energy > 0`), articulated
-//!   holographic filament waves stretch outward from the sphere, reaching toward active screen
-//!   targets `(reach_x, reach_y)` or flexing symmetrically in sync with code edits, AST checks,
-//!   desktop clicks/drags, and 3D sculpting pulses.
-//! - **Smooth materialize / dematerialize (`visibility: 0.0..=1.0`)**: fades cleanly to 0% alpha
-//!   and hides completely when idle.
+//! It is always the same figure: a core of neural filaments inside a glass shell, with the two
+//! rings of a gyroscope. What it does is told by its colour, by its hands and by a sign of each
+//! phase (a sweep while it reads, arcs while it compiles, a ring while it waits for the user, the
+//! part of the work that is done). What the AI says of itself is told by the stance
+//! ([`Pose`]): how open its rings are, its size, its energy and the tint of the rings.
+//!
+//! Hidden, it is not drawn at all.
 
 use std::f32::consts::{PI, TAU};
 use std::sync::OnceLock;
+
+use crate::embodied::{Pose, Posture};
 
 pub const ORB_DIM: usize = 144;
 pub const ORB_PIXELS: usize = ORB_DIM * ORB_DIM;
@@ -38,6 +36,8 @@ pub enum OrbState {
     /// Nothing goes on until the user answers.
     Waiting = 12,
     Done = 13,
+    /// Another heavy work is using the memory, and this one waits for it.
+    Queued = 14,
 }
 
 impl OrbState {
@@ -56,7 +56,29 @@ impl OrbState {
             11 => Self::Executing,
             12 => Self::Waiting,
             13 => Self::Done,
+            14 => Self::Queued,
             _ => Self::Idle,
+        }
+    }
+
+    /// Speed at which the figure turns: 1 is a turn of the phase for each turn of the figure.
+    pub fn spin(self) -> f32 {
+        match self {
+            Self::Waiting => 0.12,
+            Self::Queued => 0.30,
+            Self::Idle => 0.55,
+            Self::Done => 0.70,
+            Self::Reading => 0.95,
+            Self::Sculpt3D => 1.15,
+            Self::CodeAst => 1.25,
+            Self::BrowserCdp => 1.30,
+            Self::Testing => 1.40,
+            Self::Thinking => 1.45,
+            Self::Executing => 1.60,
+            Self::DesktopAct => 1.70,
+            Self::SelfEvolve => 1.85,
+            Self::Compiling => 2.05,
+            Self::Alert => 2.35,
         }
     }
 }
@@ -69,11 +91,14 @@ pub enum PixelOrder {
     RgbaPremul,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct OrbRenderParams {
     pub state: OrbState,
     /// Animation phase in radians
     pub phase: f32,
+    /// What the figure has turned. It is added up by whoever draws, so that a change of state
+    /// changes its speed and never its place.
+    pub turned: f32,
     /// Glide velocity `(vx, vy)` in pixels/frame (drives directional thrust streaks & forward reach)
     pub vel_x: f32,
     pub vel_y: f32,
@@ -90,6 +115,10 @@ pub struct OrbRenderParams {
     pub impact_pulse: f32,
     /// Part of the work done, `0.0..=1.0`, drawn as an arc around the sphere
     pub progress: Option<f32>,
+    /// What the AI says of itself.
+    pub pose: Pose,
+    /// How far the sparks have gone, from 0 to 1. At both ends there are none.
+    pub spark: f32,
     pub order: PixelOrder,
 }
 
@@ -98,6 +127,7 @@ impl Default for OrbRenderParams {
         Self {
             state: OrbState::Idle,
             phase: 0.0,
+            turned: 0.0,
             vel_x: 0.0,
             vel_y: 0.0,
             ram_used_pct: 50.0,
@@ -107,6 +137,8 @@ impl Default for OrbRenderParams {
             reach_y: 0.0,
             impact_pulse: 0.0,
             progress: None,
+            pose: Posture::Plain.pose(),
+            spark: 0.0,
             order: PixelOrder::RgbaPremul,
         }
     }
@@ -116,8 +148,8 @@ impl Default for OrbRenderParams {
 struct Seg3D {
     p0: [f32; 3],
     p1: [f32; 3],
-    /// 0 = dense inner core, 1 = dendrites & mid-sphere web, 2 = equatorial gyro band,
-    /// 3 = diagonal laser axis ring, 4 = polar holographic shell crowns
+    /// 0 = dense inner core, 1 = dendrites & mid-sphere web, 2 and 3 = the two rings,
+    /// 4 = polar holographic shell crowns
     layer: u8,
     weight: f32,
     accent: u8,
@@ -367,65 +399,30 @@ fn build_scene_3d() -> OrbScene3D {
         );
     }
 
-    // LAYER 2: Equatorial Sweeping Braided Gyroscope Ring (tilted ~17°, r = 0.90..1.05)
-    let (eq_st, eq_ct) = 0.29_f32.sin_cos();
-    let (eq_sr, eq_cr) = (-0.07_f32).sin_cos();
-    for strand in 0..4usize {
-        let n_pts = 72usize;
-        let r_base = 0.92 + (strand as f32) * 0.036;
-        let mut prev: Option<[f32; 3]> = None;
-        for k in 0..=n_pts {
-            let a = (k as f32 / n_pts as f32) * TAU;
-            let jitter_r = r_base + rng.signed() * 0.022;
-            let lx = a.cos() * jitter_r;
-            let ly = rng.signed() * 0.026;
-            let lz = a.sin() * jitter_r;
-            let ty = ly * eq_ct - lz * eq_st;
-            let tz = ly * eq_st + lz * eq_ct;
-            let pt = [lx * eq_cr - ty * eq_sr, lx * eq_sr + ty * eq_cr, tz];
-            if let Some(p0) = prev {
-                segments.push(Seg3D {
-                    p0,
-                    p1: pt,
-                    layer: 2,
-                    weight: if strand == 1 || strand == 2 {
-                        1.25
-                    } else {
-                        0.85
-                    },
-                    accent: 110,
-                });
+    // LAYERS 2 and 3: the two rings of the gyroscope, both made flat. The second one is raised
+    // when it is drawn, as much as the stance says.
+    for (layer, radius, accent) in [(2u8, 0.98_f32, 215u8), (3, 0.90, 255)] {
+        for strand in 0..4usize {
+            let n_pts = 72usize;
+            let r_base = radius + (strand as f32 - 1.5) * 0.022;
+            let middle = strand == 1 || strand == 2;
+            let mut prev: Option<[f32; 3]> = None;
+            for k in 0..=n_pts {
+                let a = (k as f32 / n_pts as f32) * TAU;
+                let j = if middle { 0.004 } else { 0.014 };
+                let r = r_base + rng.signed() * j;
+                let pt = [a.cos() * r, rng.signed() * j, a.sin() * r];
+                if let Some(p0) = prev {
+                    segments.push(Seg3D {
+                        p0,
+                        p1: pt,
+                        layer,
+                        weight: if middle { 1.45 } else { 0.85 },
+                        accent,
+                    });
+                }
+                prev = Some(pt);
             }
-            prev = Some(pt);
-        }
-    }
-
-    // LAYER 3: Diagonal Laser-Bright Axis Slash Ring (tilted ~56°, r = 0.94)
-    let (dsr, dcr) = 0.56_f32.sin_cos();
-    let (dsy, dcy) = 0.04_f32.sin_cos();
-    for strand in 0..3usize {
-        let n_pts = 64usize;
-        let r_base = 0.91 + (strand as f32) * 0.016;
-        let mut prev: Option<[f32; 3]> = None;
-        for k in 0..=n_pts {
-            let a = (k as f32 / n_pts as f32) * TAU;
-            let j = if strand == 1 { 0.005 } else { 0.016 };
-            let lx = rng.signed() * j;
-            let ly = a.cos() * (r_base + rng.signed() * j);
-            let lz = a.sin() * (r_base + rng.signed() * j);
-            let yx = lx * dcy + lz * dsy;
-            let yz = -lx * dsy + lz * dcy;
-            let pt = [yx * dcr - ly * dsr, yx * dsr + ly * dcr, yz];
-            if let Some(p0) = prev {
-                segments.push(Seg3D {
-                    p0,
-                    p1: pt,
-                    layer: 3,
-                    weight: if strand == 1 { 1.65 } else { 1.05 },
-                    accent: 180,
-                });
-            }
-            prev = Some(pt);
         }
     }
 
@@ -533,8 +530,27 @@ pub fn accent_rgb(state: OrbState) -> [f32; 3] {
     state_palette(state).1
 }
 
-/// Returns `(deep_rgb, primary_rgb, secondary_rgb, hot_core_rgb)` in `0.0..=1.0`.
-fn state_palette(state: OrbState) -> ([f32; 3], [f32; 3], [f32; 3], [f32; 3]) {
+/// Deep, primary, secondary and hottest colour, in `0.0..=1.0`.
+type Palette = ([f32; 3], [f32; 3], [f32; 3], [f32; 3]);
+
+/// The colours of what it does, tinged by what the AI says of itself: the rings take most of it.
+/// What must not be missed keeps its own.
+fn palette(state: OrbState, pose: &Pose) -> Palette {
+    let own = state_palette(state);
+    if matches!(state, OrbState::Alert | OrbState::Waiting) {
+        return own;
+    }
+    let mix = |a: [f32; 3], b: [f32; 3], t: f32| [0, 1, 2].map(|i| a[i] + (b[i] - a[i]) * t);
+    let dark = pose.colour.map(|c| c * 0.45);
+    (
+        mix(own.0, dark, pose.tint * 0.5),
+        mix(own.1, pose.colour, pose.tint * 0.5),
+        mix(own.2, pose.colour, (pose.tint * 1.5).min(1.0)),
+        own.3,
+    )
+}
+
+fn state_palette(state: OrbState) -> Palette {
     match state {
         OrbState::Idle => (
             [0.72, 0.31, 0.07],
@@ -614,6 +630,12 @@ fn state_palette(state: OrbState) -> ([f32; 3], [f32; 3], [f32; 3], [f32; 3]) {
             [1.00, 0.60, 0.22],
             [1.00, 0.92, 0.90],
         ),
+        OrbState::Queued => (
+            [0.42, 0.26, 0.10],
+            [0.86, 0.62, 0.28],
+            [0.96, 0.80, 0.52],
+            [1.00, 0.95, 0.86],
+        ),
         OrbState::Done => (
             [0.05, 0.50, 0.20],
             [0.22, 0.94, 0.48],
@@ -661,6 +683,17 @@ impl Rot3 {
             self.m[1][0] * v[0] + self.m[1][1] * v[1] + self.m[1][2] * v[2],
             self.m[2][0] * v[0] + self.m[2][1] * v[1] + self.m[2][2] * v[2],
         ]
+    }
+
+    /// First `inner` and then this one.
+    fn after(&self, inner: &Self) -> Self {
+        let mut m = [[0.0; 3]; 3];
+        for (row, own) in m.iter_mut().zip(&self.m) {
+            for (k, cell) in row.iter_mut().enumerate() {
+                *cell = (0..3).map(|i| own[i] * inner.m[i][k]).sum();
+            }
+        }
+        Self { m }
     }
 }
 
@@ -812,8 +845,7 @@ fn draw_wave_hand(
     }
 }
 
-/// Renders one complete 144×144×4 premultiplied alpha frame of Neural Orb v3.2 with zero heap
-/// allocations, zero outer red ring, smooth visibility scaling, and synchronized kinetic wave-hands.
+/// Renders one complete `144 × 144` premultiplied frame without using the heap.
 pub fn render_orb_frame(buf: &mut [u8; ORB_BUF_BYTES], params: &OrbRenderParams) {
     let vis = params.visibility.clamp(0.0, 1.0);
     if vis <= 0.01 {
@@ -825,32 +857,36 @@ pub fn render_orb_frame(buf: &mut [u8; ORB_BUF_BYTES], params: &OrbRenderParams)
     let phase = params.phase;
     let work = params.work_energy.clamp(0.0, 1.0);
     let impact = params.impact_pulse.clamp(0.0, 1.0);
-    let (deep, primary, secondary, core_col) = state_palette(params.state);
+    let pose = &params.pose;
+    let (deep, primary, secondary, core_col) = palette(params.state, pose);
 
-    let (spin_mul, pulse_gain) = match params.state {
-        OrbState::Idle => (0.55_f32, 0.90 + 0.12 * (phase * 1.1).sin()),
-        OrbState::Thinking => (1.45_f32, 1.04 + 0.18 * (phase * 2.4).sin()),
-        OrbState::CodeAst => (1.25_f32, 1.06 + 0.16 * (phase * 2.8).sin()),
-        OrbState::DesktopAct => (1.70_f32, 1.12 + 0.16 * (phase * 3.2).sin()),
-        OrbState::BrowserCdp => (1.30_f32, 1.04 + 0.16 * (phase * 2.5).sin()),
-        OrbState::Sculpt3D => (1.15_f32, 1.10 + 0.18 * (phase * 2.2).sin()),
-        OrbState::SelfEvolve => (1.85_f32, 1.16 + 0.22 * (phase * 3.6).sin()),
-        OrbState::Alert => (2.35_f32, 0.95 + 0.45 * (phase * 7.5).sin().abs()),
-        OrbState::Reading => (0.95_f32, 1.02 + 0.10 * (phase * 2.0).sin()),
-        OrbState::Compiling => (2.05_f32, 1.08 + 0.14 * (phase * 3.0).sin()),
-        OrbState::Testing => (1.40_f32, 1.06 + 0.16 * (phase * 3.4).sin()),
-        OrbState::Executing => (1.60_f32, 1.04 + 0.16 * (phase * 2.6).sin()),
-        OrbState::Waiting => (0.12_f32, 0.85 + 0.40 * (phase * 2.0).sin().abs()),
-        OrbState::Done => (0.70_f32, 1.12),
+    let pulse_gain = match params.state {
+        OrbState::Idle => 0.90 + 0.12 * (phase * 1.1).sin(),
+        OrbState::Thinking => 1.04 + 0.18 * (phase * 2.4).sin(),
+        OrbState::CodeAst => 1.06 + 0.16 * (phase * 2.8).sin(),
+        OrbState::DesktopAct => 1.12 + 0.16 * (phase * 3.2).sin(),
+        OrbState::BrowserCdp => 1.04 + 0.16 * (phase * 2.5).sin(),
+        OrbState::Sculpt3D => 1.10 + 0.18 * (phase * 2.2).sin(),
+        OrbState::SelfEvolve => 1.16 + 0.22 * (phase * 3.6).sin(),
+        OrbState::Alert => 0.95 + 0.45 * (phase * 7.5).sin().abs(),
+        OrbState::Reading => 1.02 + 0.10 * (phase * 2.0).sin(),
+        OrbState::Compiling => 1.08 + 0.14 * (phase * 3.0).sin(),
+        OrbState::Testing => 1.06 + 0.16 * (phase * 3.4).sin(),
+        OrbState::Executing => 1.04 + 0.16 * (phase * 2.6).sin(),
+        OrbState::Waiting => 0.85 + 0.40 * (phase * 2.0).sin().abs(),
+        OrbState::Done => 1.12,
+        OrbState::Queued => 0.72 + 0.50 * (phase * 1.6).sin().abs(),
     };
-    let pulse_gain = pulse_gain + impact * 0.32;
+    let pulse_gain = pulse_gain + impact * 0.32 + pose.energy * (0.08 + 0.10 * (phase * 2.6).sin());
 
-    let p = phase * spin_mul;
+    let p = params.turned;
+    let gyro = Rot3::from_euler(p * 0.62, 0.30 + 0.10 * (p * 0.6).cos(), 0.42 + p * 0.10);
+    let raised = Rot3::from_euler(0.0, 0.0, pose.open * PI * 0.5);
     let rots = [
         Rot3::from_euler(p * 0.95, p * 0.38, 0.12 * (p * 0.5).sin()),
         Rot3::from_euler(p * 0.55, 0.18 * (p * 0.4).sin(), 0.08 * (p * 0.3).cos()),
-        Rot3::from_euler(-p * 0.82, 0.10 * (p * 0.6).cos(), 0.06 * (p * 0.5).sin()),
-        Rot3::from_euler(p * 0.42, 0.08 * (p * 0.7).sin(), p * 0.22),
+        gyro,
+        gyro.after(&raised),
         Rot3::from_euler(-p * 0.34, 0.12 * (p * 0.35).sin(), 0.0),
     ];
 
@@ -865,7 +901,7 @@ pub fn render_orb_frame(buf: &mut [u8; ORB_BUF_BYTES], params: &OrbRenderParams)
 
     // 2. Project & splat all 3D holographic neural filaments (smooth expand on materialize)
     let half = (ORB_DIM as f32) * 0.5;
-    let scale_px = (45.5 + 3.0 * work) * (0.65 + 0.35 * vis);
+    let scale_px = (45.5 + 3.0 * work) * (0.65 + 0.35 * vis) * pose.size;
     let cam_dist = 3.25_f32;
     let base_gain = 205.0 * pulse_gain * vis;
 
@@ -896,6 +932,18 @@ pub fn render_orb_frame(buf: &mut [u8; ORB_BUF_BYTES], params: &OrbRenderParams)
             intensity,
             seg.accent,
         );
+    }
+
+    // 2b. The glass: light where the shell is seen from the side.
+    for (py, row) in energy.as_chunks_mut::<ORB_DIM>().0.iter_mut().enumerate() {
+        let y = (py as f32 + 0.5 - half) / scale_px;
+        for (px, dst) in row.iter_mut().enumerate() {
+            let x = (px as f32 + 0.5 - half) / scale_px;
+            let from_edge = (x * x + y * y).sqrt() / 0.84;
+            if from_edge < 1.0 {
+                *dst = dst.saturating_add((95.0 * from_edge.powi(5) * vis) as u16);
+            }
+        }
     }
 
     // 3. Synchronized Kinetic Energy-Wave "Hands" extending dynamically while working
@@ -1011,6 +1059,30 @@ pub fn render_orb_frame(buf: &mut [u8; ORB_BUF_BYTES], params: &OrbRenderParams)
         }
     }
 
+    // 4b'. Sparks: lights that leave the figure in every direction and go out on the way.
+    if params.spark > 0.0 && params.spark < 1.0 {
+        const SPARKS: usize = 14;
+        let gone = 1.0 - (1.0 - params.spark) * (1.0 - params.spark);
+        let light = (params.spark * 8.0).min(1.0) * (1.0 - params.spark) * vis;
+        for k in 0..SPARKS {
+            // Not all as far, nor at the same distance from each other.
+            let odd = (k * 7 % 5) as f32 / 5.0;
+            let (sin, cos) = ((k as f32 + odd * 0.6) / SPARKS as f32 * TAU).sin_cos();
+            let head = 28.0 + gone * (28.0 + 12.0 * odd);
+            let tail = head - 7.0 * (1.0 - params.spark);
+            splat_aa_line(
+                &mut energy,
+                &mut accent_buf,
+                half + cos * tail,
+                half + sin * tail,
+                half + cos * head,
+                half + sin * head,
+                900.0 * light,
+                250,
+            );
+        }
+    }
+
     // 4c. What tells the phases apart at a glance: a sweep while reading, turning arcs while
     // compiling, a blinking ring while waiting, and the progress arc whenever it is known.
     let mut arc = |radius: f32, from: f32, sweep: f32, intensity: f32| {
@@ -1116,5 +1188,88 @@ pub fn render_orb_frame(buf: &mut [u8; ORB_BUF_BYTES], params: &OrbRenderParams)
             buf[out_i + 2] = b_u8;
             buf[out_i + 3] = a_u8;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(params: &OrbRenderParams) -> Vec<[u8; 4]> {
+        let mut buf = Box::new([0u8; ORB_BUF_BYTES]);
+        render_orb_frame(&mut buf, params);
+        buf.as_chunks::<4>().0.to_vec()
+    }
+
+    fn apart(a: &[[u8; 4]], b: &[[u8; 4]]) -> f32 {
+        let off = |(p, q): (&[u8; 4], &[u8; 4])| (0..4).map(|c| p[c].abs_diff(q[c])).max();
+        let sum: u32 = a.iter().zip(b).filter_map(off).map(u32::from).sum();
+        sum as f32 / a.len() as f32
+    }
+
+    #[test]
+    fn every_stance_is_a_valid_picture_of_the_same_figure() {
+        let plain = frame(&OrbRenderParams::default());
+        // From the first to the last lit point of each row: inside, the threads always move.
+        let outline = |f: &[[u8; 4]]| {
+            let mut inside = vec![false; ORB_PIXELS];
+            for (row, filled) in f.chunks(ORB_DIM).zip(inside.chunks_mut(ORB_DIM)) {
+                let first = row.iter().position(|p| p[3] > 90);
+                let last = row.iter().rposition(|p| p[3] > 90);
+                if let (Some(first), Some(last)) = (first, last) {
+                    filled[first..=last].fill(true);
+                }
+            }
+            inside
+        };
+        for posture in Posture::ALL {
+            let seen = frame(&OrbRenderParams {
+                pose: posture.pose(),
+                spark: 0.4,
+                work_energy: 1.0,
+                ..OrbRenderParams::default()
+            });
+            assert!(seen.iter().all(|p| p[..3].iter().all(|c| *c <= p[3])));
+            assert_eq!((seen[0][3], seen[ORB_PIXELS - 1][3]), (0, 0), "corners");
+            let still = frame(&OrbRenderParams {
+                pose: posture.pose(),
+                ..OrbRenderParams::default()
+            });
+            let (a, b) = (outline(&plain), outline(&still));
+            let both = a.iter().zip(&b).filter(|(a, b)| **a && **b).count();
+            let any = a.iter().zip(&b).filter(|(a, b)| **a || **b).count();
+            assert!(both * 100 > any * 80, "{posture:?}: {both} of {any}");
+            if posture != Posture::Plain {
+                assert!(apart(&plain, &still) > 4.0, "{posture:?} is seen");
+            }
+        }
+    }
+
+    #[test]
+    fn what_needs_the_user_keeps_its_colour_whatever_the_ai_feels() {
+        for state in [OrbState::Alert, OrbState::Waiting] {
+            let pose = Posture::Harmonized.pose();
+            assert_eq!(palette(state, &pose), state_palette(state));
+        }
+        let pose = Posture::Harmonized.pose();
+        let (_, _, ring, _) = palette(OrbState::Thinking, &pose);
+        assert!(ring[1] > ring[2], "green rings while it thinks: {ring:?}");
+    }
+
+    #[test]
+    fn a_change_of_state_does_not_move_the_figure_at_once() {
+        let at = |state, turned| {
+            frame(&OrbRenderParams {
+                state,
+                turned,
+                phase: 40.0,
+                ..OrbRenderParams::default()
+            })
+        };
+        let bright = |f: &[[u8; 4]]| f.iter().map(|p| [p[3]; 4]).collect::<Vec<_>>();
+        let before = bright(&at(OrbState::CodeAst, 50.0));
+        let same = bright(&at(OrbState::SelfEvolve, 50.0));
+        let turned = bright(&at(OrbState::CodeAst, 51.0));
+        assert!(apart(&before, &same) * 2.0 < apart(&before, &turned));
     }
 }

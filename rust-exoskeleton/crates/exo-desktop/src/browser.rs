@@ -105,6 +105,12 @@ fn resolve_node_exe() -> PathBuf {
     PathBuf::from("node")
 }
 
+/// Whether an operation may open a browser when there is none. What only looks, or closes, must
+/// not leave one running: it takes hundreds of MB.
+fn may_launch(op: &str, asked: Option<bool>) -> bool {
+    asked.unwrap_or(matches!(op, "navigate" | "click" | "type" | "eval"))
+}
+
 /// Does one operation. `request` holds the arguments of the tool as they came.
 pub fn run_browser(paths: &ControlPaths, request: &Value) -> Result<Value> {
     let started = Instant::now();
@@ -118,7 +124,10 @@ pub fn run_browser(paths: &ControlPaths, request: &Value) -> Result<Value> {
             script.display()
         )));
     }
-    let op = request["op"].as_str().unwrap_or("tabs").to_string();
+    let op = request["op"].as_str().unwrap_or("tabs").to_lowercase();
+    let mut request = request.clone();
+    request["autoLaunch"] = json!(may_launch(&op, request["autoLaunch"].as_bool()));
+    let request = &request;
     let wait = request["waitMs"].as_u64().unwrap_or(0).min(60_000);
     let deadline = env_deadline("TOTALCONTROLLER_BROWSER_TIMEOUT_MS", BROWSER_DEADLINE_MS)
         + Duration::from_millis(wait);
@@ -172,4 +181,51 @@ pub fn run_browser(paths: &ControlPaths, request: &Value) -> Result<Value> {
     }
     answer["elapsedMs"] = json!(started.elapsed().as_millis() as u64);
     Ok(answer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn looking_never_opens_a_browser_unless_asked() {
+        for op in [
+            "tabs",
+            "dom-map",
+            "text",
+            "wait",
+            "console",
+            "network",
+            "screenshot",
+            "close",
+        ] {
+            assert!(!may_launch(op, None), "{op}");
+            assert!(may_launch(op, Some(true)), "{op}");
+        }
+        assert!(may_launch("navigate", None));
+        assert!(!may_launch("navigate", Some(false)));
+    }
+
+    #[test]
+    fn without_a_browser_tabs_is_empty_and_reading_says_how_to_open_one() {
+        // A port where nobody listens: it was free a moment ago.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .expect("port")
+            .port();
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let paths = ControlPaths::from_root(root);
+        let tabs = run_browser(&paths, &json!({ "op": "tabs", "port": port })).expect("tabs");
+        assert_eq!(
+            (&tabs["count"], &tabs["running"], &tabs["autoLaunched"]),
+            (&json!(0), &json!(false), &json!(false)),
+            "{tabs}"
+        );
+        let err = run_browser(&paths, &json!({ "op": "dom-map", "port": port }))
+            .expect_err("nothing to read")
+            .to_string();
+        assert!(err.contains("op='launch'"), "{err}");
+        // Still nobody: neither of them started a browser.
+        assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_err());
+    }
 }

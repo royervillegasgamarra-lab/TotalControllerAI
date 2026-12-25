@@ -2,8 +2,9 @@
 //! them. The state lives in `orb_state.rs`, the drawing in `overlay_sdf.rs` and the windows in
 //! `orb_window.rs`. Without a desktop everything here does nothing.
 //!
-//! `TOTALCONTROLLER_ORB=0` turns it off, `TOTALCONTROLLER_SOUND=1` gives it sound and
-//! `TOTALCONTROLLER_ORB_MOTION=reduced` calms it down.
+//! `TOTALCONTROLLER_ORB=0` turns it off, `TOTALCONTROLLER_SOUND=1` gives it sound,
+//! `TOTALCONTROLLER_ORB_MOTION=reduced` calms it down and `TOTALCONTROLLER_AGENT_NAME` gives the AI
+//! another name.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -12,8 +13,9 @@ use std::time::Instant;
 use exo_core::task::TaskEvent;
 
 use crate::dpi_win32::VirtualScreen;
+pub use crate::embodied::{Embodied, Gesture, Posture};
 pub use crate::orb_state::state_of;
-use crate::orb_state::{Session, now_ms, private_slot};
+use crate::orb_state::{Session, agent_name, now_ms, private_slot};
 use crate::overlay_sdf::render_orb_frame;
 pub use crate::overlay_sdf::{ORB_BUF_BYTES, ORB_DIM, OrbRenderParams, OrbState, PixelOrder};
 
@@ -172,6 +174,35 @@ fn show() {
         crate::orb_window::start(&SHUTDOWN);
         crate::orb_window::wake();
     }
+}
+
+/// Who uses this session, from the name of its MCP client. It is shown when there are several.
+/// `TOTALCONTROLLER_AGENT_NAME` wins over what the client says: the user wrote it.
+pub fn orb_set_agent(client: &str) {
+    let given = std::env::var("TOTALCONTROLLER_AGENT_NAME").unwrap_or_default();
+    let name = if given.trim().is_empty() {
+        client
+    } else {
+        &given
+    };
+    session().set_agent(&agent_name(name));
+}
+
+/// File in hand. Empty when there is none.
+pub fn orb_set_task(task: &str) {
+    session().set_task(task);
+}
+
+/// How the AI says that it is: `state:gesture:whisper`. `false` when the state is not known, and
+/// then the Orb goes on as it was.
+pub fn orb_embody(text: &str) -> bool {
+    let clean = exo_core::privacy::redact_secrets(text);
+    let Some(one) = Embodied::parse(&clean) else {
+        return false;
+    };
+    session().embody(&one, now_ms());
+    show();
+    true
 }
 
 /// Computes the orb window top-left `(goal_x, goal_y)` so the orb hovers at a crisp `~54 px`
@@ -372,10 +403,12 @@ pub fn orb_shutdown() {
 }
 
 /// Benchmarks `render_orb_frame` over `bench_frames` frames and writes a crisp 144×144 PNG preview
-/// (optionally composited over pure black so the glowing golden filaments match dark-canvas viewers).
+/// (optionally composited over pure black, as seen on a dark desktop). `mood` is how it would look
+/// after [`orb_embody`].
 pub fn render_orb_preview_png(
     out_path: &std::path::Path,
     state: OrbState,
+    mood: Option<&Embodied>,
     phase: f32,
     ram_used_pct: f32,
     dark_backdrop: bool,
@@ -393,6 +426,7 @@ pub fn render_orb_preview_png(
     let params = OrbRenderParams {
         state,
         phase,
+        turned: phase * state.spin(),
         vel_x: 0.0,
         vel_y: 0.0,
         ram_used_pct,
@@ -402,6 +436,12 @@ pub fn render_orb_preview_png(
         reach_y,
         impact_pulse: 0.0,
         progress: (state == OrbState::Testing).then_some(0.44),
+        pose: mood.map_or(Posture::Plain, |m| m.posture).pose(),
+        spark: if mood.is_some_and(|m| m.gesture == Gesture::Spark) {
+            0.35
+        } else {
+            0.0
+        },
         order: PixelOrder::RgbaPremul,
     };
     // Warm up OnceLock 3D scene + LUT once before timing
@@ -412,6 +452,7 @@ pub fn render_orb_preview_png(
     for i in 0..bench_frames {
         let mut p = params;
         p.phase = phase + (i as f32) * 0.05;
+        p.turned = p.phase * state.spin();
         render_orb_frame(&mut buf, &p);
     }
     let elapsed_us = t0.elapsed().as_secs_f64() * 1_000_000.0;

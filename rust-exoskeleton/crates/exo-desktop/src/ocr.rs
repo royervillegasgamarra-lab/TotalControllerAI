@@ -22,6 +22,8 @@ use crate::dpi_win32::init_dpi_awareness;
 use crate::dpi_win32::{VirtualScreen, normalize_coord, record_capture_surface};
 
 pub const OCR_SNAPSHOT_TTL_MS: u64 = 60_000;
+/// More than any screen holds.
+pub const MAX_OCR_LINES: usize = 1_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -43,17 +45,58 @@ pub struct OcrTarget {
 #[serde(rename_all = "camelCase")]
 pub struct OcrObserveReport {
     pub source: String,
+    /// What it was read with: `es-MX`, `es-MX+en-US`...
     pub language: String,
+    /// Languages that were wanted and are not installed.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub missing: Vec<String>,
     pub total_lines: usize,
     pub returned: usize,
     pub observe_ms: u64,
     pub targets: Vec<OcrTarget>,
 }
 
+impl OcrTarget {
+    /// One line: `#o1 "text" @x,y`, where the point is the one to click.
+    pub fn line(&self) -> String {
+        let text = self.text.replace('"', "'");
+        format!(
+            "#{} \"{text}\" @{},{}",
+            self.ref_id, self.center_x, self.center_y
+        )
+    }
+}
+
+/// Lines from `offset`, whole, while they fit in `max_bytes`, and where to go on from if they do
+/// not. The first one is always given, so that reading always advances.
+pub fn compact_lines(
+    targets: &[OcrTarget],
+    offset: usize,
+    max_lines: usize,
+    max_bytes: usize,
+) -> (String, usize, Option<usize>) {
+    let mut text = String::new();
+    let mut given = 0;
+    for target in targets.iter().skip(offset).take(max_lines.max(1)) {
+        let line = target.line();
+        if given > 0 && text.len() + 1 + line.len() > max_bytes {
+            break;
+        }
+        if given > 0 {
+            text.push('\n');
+        }
+        text.push_str(&line);
+        given += 1;
+    }
+    let next = offset + given;
+    (text, given, (next < targets.len()).then_some(next))
+}
+
 #[derive(Debug, Default)]
 struct OcrCache {
     updated_ms: u64,
     source: String,
+    language: String,
     targets: Vec<OcrTarget>,
     by_ref: HashMap<String, OcrTarget>,
 }
@@ -71,7 +114,7 @@ fn unix_ms_now() -> u64 {
         .unwrap_or(0)
 }
 
-pub(crate) fn store_ocr_targets(source: &str, targets: Vec<OcrTarget>) {
+pub(crate) fn store_ocr_targets(source: &str, language: &str, targets: Vec<OcrTarget>) {
     let mut by_ref = HashMap::with_capacity(targets.len());
     for t in &targets {
         by_ref.insert(t.ref_id.clone(), t.clone());
@@ -79,9 +122,152 @@ pub(crate) fn store_ocr_targets(source: &str, targets: Vec<OcrTarget>) {
     if let Ok(mut guard) = cache_lock().lock() {
         guard.updated_ms = unix_ms_now();
         guard.source = source.to_string();
+        guard.language = language.to_string();
         guard.targets = targets;
         guard.by_ref = by_ref;
     }
+}
+
+/// The last reading of the same place, to go on with it: its references are still the same.
+pub fn last_ocr(window_title: Option<&str>) -> Option<OcrObserveReport> {
+    let guard = cache_lock().lock().ok()?;
+    if unix_ms_now().saturating_sub(guard.updated_ms) > OCR_SNAPSHOT_TTL_MS {
+        return None;
+    }
+    let same = match window_title.map(str::trim).filter(|t| !t.is_empty()) {
+        Some(title) => {
+            let title = title.to_ascii_lowercase();
+            let source = guard.source.strip_prefix("window:")?;
+            source.to_ascii_lowercase().contains(&title)
+        }
+        None => !guard.source.starts_with("window:"),
+    };
+    same.then(|| OcrObserveReport {
+        source: guard.source.clone(),
+        language: guard.language.clone(),
+        missing: Vec::new(),
+        total_lines: guard.targets.len(),
+        returned: guard.targets.len(),
+        observe_ms: 0,
+        targets: guard.targets.clone(),
+    })
+}
+
+/// Read when nobody says otherwise, in this order.
+const DEFAULT_LANGS: [&str; 2] = ["es", "en"];
+
+/// `es` of `es-MX`.
+pub(crate) fn primary_lang(tag: &str) -> String {
+    let main = tag.trim().split(['-', '_']).next().unwrap_or_default();
+    main.to_ascii_lowercase()
+}
+
+/// Which of the installed languages to read with, and which of the wanted ones are missing.
+/// `asked` is `es`, `en`, `es,en`...; without it, Spanish and English, and before them the
+/// language of the user when it is another. One of each, because `es-ES` and `es-MX` read the same.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn choose_languages(
+    installed: &[String],
+    user: Option<&str>,
+    asked: Option<&str>,
+) -> (Vec<String>, Vec<String>) {
+    let asked: Vec<&str> = asked
+        .unwrap_or_default()
+        .split([',', '+', ' '])
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.eq_ignore_ascii_case("auto"))
+        .collect();
+    let mut wanted: Vec<&str> = asked.clone();
+    if asked.is_empty() {
+        let other = user.filter(|u| !DEFAULT_LANGS.contains(&primary_lang(u).as_str()));
+        wanted.extend(other);
+        wanted.extend(DEFAULT_LANGS);
+    }
+    let (mut chosen, mut missing): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
+    for lang in wanted {
+        let main = primary_lang(lang);
+        // The exact one, else that of the user, else any of that language.
+        let same = |tag: &&String| primary_lang(tag) == main;
+        let found = installed
+            .iter()
+            .find(|tag| tag.eq_ignore_ascii_case(lang))
+            .or_else(|| {
+                let own = |tag: &&String| user.is_some_and(|u| tag.eq_ignore_ascii_case(u));
+                installed.iter().filter(same).find(own)
+            })
+            .or_else(|| installed.iter().find(same));
+        match found {
+            Some(tag) if !chosen.iter().any(|c| primary_lang(c) == main) => {
+                chosen.push(tag.clone());
+            }
+            Some(_) => {}
+            None if !missing.contains(&main) => missing.push(main),
+            None => {}
+        }
+    }
+    if chosen.is_empty() && asked.is_empty() {
+        chosen.extend(installed.first().cloned());
+    }
+    (chosen, missing)
+}
+
+/// How to add a language, for whoever can decide it: it asks for administrator rights.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn install_hint(lang: &str) -> String {
+    let tag = match lang {
+        "es" => "es-MX",
+        "en" => "en-US",
+        other => other,
+    };
+    format!(
+        "Add-WindowsCapability -Online -Name \"Language.OCR~~~{tag}~0.0.1.0\" (PowerShell as administrator)"
+    )
+}
+
+/// A line of text in the picture that was read, in its pixels.
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+struct ReadLine {
+    text: String,
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl ReadLine {
+    fn shared_area(&self, other: &Self) -> f64 {
+        let w = self.x1.min(other.x1) - self.x0.max(other.x0);
+        let h = self.y1.min(other.y1) - self.y0.max(other.y0);
+        w.max(0.0) * h.max(0.0)
+    }
+
+    fn area(&self) -> f64 {
+        ((self.x1 - self.x0) * (self.y1 - self.y0)).max(1.0)
+    }
+}
+
+/// Adds what only the other language could read. Where both read something, the first one stays.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn merge_lines(mut first: Vec<ReadLine>, second: Vec<ReadLine>) -> Vec<ReadLine> {
+    let new: Vec<ReadLine> = second
+        .into_iter()
+        .filter(|line| {
+            let known: f64 = first.iter().map(|f| f.shared_area(line)).sum();
+            known < line.area() * 0.3
+        })
+        .collect();
+    if new.is_empty() {
+        return first;
+    }
+    first.extend(new);
+    first.sort_by(|a, b| {
+        (a.y0, a.x0)
+            .partial_cmp(&(b.y0, b.x0))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    first
 }
 
 /// Detects the Windows `xcap::Window::capture_image()` DPI artifact where a physical `W×H` buffer
@@ -222,6 +408,7 @@ pub(crate) fn capture_surface_for_ocr(
 #[cfg(windows)]
 pub(crate) fn observe_screen_ocr_win32(
     window_title: Option<&str>,
+    lang: Option<&str>,
     limit: usize,
 ) -> Result<OcrObserveReport> {
     use windows::Graphics::Imaging::{BitmapAlphaMode, BitmapPixelFormat, SoftwareBitmap};
@@ -229,12 +416,11 @@ pub(crate) fn observe_screen_ocr_win32(
     use windows::Security::Cryptography::CryptographicBuffer;
 
     let started = Instant::now();
+    // Before the picture: a language that is not there is known at once.
+    let (engines, missing) = ocr_engines(lang)?;
     let (source, origin_x, origin_y, mut img, scale_factor) =
         capture_surface_for_ocr_with_scale(window_title)?;
 
-    let engine = OcrEngine::TryCreateFromUserProfileLanguages().map_err(|e| {
-        ExoError::InvalidInput(format!("Windows.Media.Ocr engine unavailable: {e}"))
-    })?;
     let max_dim = OcrEngine::MaxImageDimension().unwrap_or(2600).max(512);
     let orig_w = img.width().max(1);
     let orig_h = img.height().max(1);
@@ -278,23 +464,19 @@ pub(crate) fn observe_screen_ocr_win32(
     drop(bgra);
     drop(ibuf);
 
-    let res = engine
-        .RecognizeAsync(&bitmap)
-        .and_then(|op| op.join())
-        .map_err(|e| {
-            ExoError::InvalidInput(format!("Windows.Media.Ocr RecognizeAsync failed: {e}"))
-        })?;
+    let mut read: Vec<ReadLine> = Vec::new();
+    for (n, (_, engine)) in engines.iter().enumerate() {
+        let lines = recognize_lines(engine, &bitmap)?;
+        read = if n == 0 {
+            lines
+        } else {
+            merge_lines(read, lines)
+        };
+    }
     drop(bitmap);
+    let tags: Vec<&str> = engines.iter().map(|(tag, _)| tag.as_str()).collect();
+    let language = tags.join("+");
 
-    let language = engine
-        .RecognizerLanguage()
-        .and_then(|lang| lang.LanguageTag())
-        .map(|s| s.to_string_lossy())
-        .unwrap_or_else(|_| "user-profile".to_string());
-
-    let lines = res
-        .Lines()
-        .map_err(|e| ExoError::InvalidInput(format!("WinRT OcrResult.Lines failed: {e}")))?;
     let surface = VirtualScreen {
         x: origin_x,
         y: origin_y,
@@ -302,41 +484,11 @@ pub(crate) fn observe_screen_ocr_win32(
         h: orig_h as i32,
     };
     record_capture_surface(surface);
-    let mut all_targets = Vec::with_capacity(lines.Size().unwrap_or(0) as usize);
+    let mut all_targets = Vec::with_capacity(read.len());
 
-    for line in lines {
-        let Ok(words) = line.Words() else {
-            continue;
-        };
-        let mut min_x = f64::INFINITY;
-        let mut min_y = f64::INFINITY;
-        let mut max_x = f64::NEG_INFINITY;
-        let mut max_y = f64::NEG_INFINITY;
-        for word in words {
-            if let Ok(r) = word.BoundingRect() {
-                let rx = r.X as f64;
-                let ry = r.Y as f64;
-                let rw = r.Width as f64;
-                let rh = r.Height as f64;
-                if rx < min_x {
-                    min_x = rx;
-                }
-                if ry < min_y {
-                    min_y = ry;
-                }
-                if (rx + rw) > max_x {
-                    max_x = rx + rw;
-                }
-                if (ry + rh) > max_y {
-                    max_y = ry + rh;
-                }
-            }
-        }
-        if !(max_x > min_x && max_y > min_y) {
-            continue;
-        }
-        let raw_text = line.Text().map(|t| t.to_string_lossy()).unwrap_or_default();
-        let sanitized: String = raw_text
+    for line in read {
+        let sanitized: String = line
+            .text
             .chars()
             .map(|c| if c.is_control() { ' ' } else { c })
             .collect();
@@ -345,6 +497,7 @@ pub(crate) fn observe_screen_ocr_win32(
             continue;
         }
 
+        let (min_x, min_y, max_x, max_y) = (line.x0, line.y0, line.x1, line.y1);
         let x = origin_x + (min_x * inv_scale_x).round() as i32;
         let y = origin_y + (min_y * inv_scale_y).round() as i32;
         let bw = (((max_x - min_x) * inv_scale_x).round() as i32).max(4);
@@ -367,9 +520,9 @@ pub(crate) fn observe_screen_ocr_win32(
         });
     }
 
-    store_ocr_targets(&source, all_targets.clone());
+    store_ocr_targets(&source, &language, all_targets.clone());
 
-    let cap = limit.clamp(1, 200);
+    let cap = limit.clamp(1, MAX_OCR_LINES);
     let total_lines = all_targets.len();
     let targets: Vec<OcrTarget> = all_targets.into_iter().take(cap).collect();
     crate::capture::trim_working_set_if_windows();
@@ -377,6 +530,7 @@ pub(crate) fn observe_screen_ocr_win32(
     Ok(OcrObserveReport {
         source,
         language,
+        missing,
         total_lines,
         returned: targets.len(),
         observe_ms: started.elapsed().as_millis() as u64,
@@ -384,10 +538,94 @@ pub(crate) fn observe_screen_ocr_win32(
     })
 }
 
+/// A recognizer and its language tag.
+#[cfg(windows)]
+type TaggedEngine = (String, windows::Media::Ocr::OcrEngine);
+
+/// The recognizers to read with, and the languages that are missing.
+#[cfg(windows)]
+fn ocr_engines(asked: Option<&str>) -> Result<(Vec<TaggedEngine>, Vec<String>)> {
+    use windows::Globalization::Language;
+    use windows::Media::Ocr::OcrEngine;
+
+    let unavailable =
+        |e: windows::core::Error| ExoError::InvalidInput(format!("Windows.Media.Ocr: {e}"));
+    let installed: Vec<String> = OcrEngine::AvailableRecognizerLanguages()
+        .map_err(unavailable)?
+        .into_iter()
+        .filter_map(|lang| lang.LanguageTag().ok())
+        .map(|tag| tag.to_string_lossy())
+        .collect();
+    let user = OcrEngine::TryCreateFromUserProfileLanguages()
+        .and_then(|engine| engine.RecognizerLanguage())
+        .and_then(|lang| lang.LanguageTag())
+        .map(|tag| tag.to_string_lossy())
+        .ok();
+    let (chosen, missing) = choose_languages(&installed, user.as_deref(), asked);
+    let mut engines = Vec::new();
+    for tag in chosen {
+        let lang = Language::CreateLanguage(&windows::core::HSTRING::from(tag.as_str()))
+            .map_err(unavailable)?;
+        engines.push((
+            tag,
+            OcrEngine::TryCreateFromLanguage(&lang).map_err(unavailable)?,
+        ));
+    }
+    if engines.is_empty() {
+        let how = missing.first().map(|l| install_hint(l)).unwrap_or_default();
+        return Err(ExoError::NotFound(format!(
+            "Windows has no text recognition for {}; installed: {}. To add it: {how}",
+            missing.join(", "),
+            installed.join(", "),
+        )));
+    }
+    Ok((engines, missing))
+}
+
+#[cfg(windows)]
+fn recognize_lines(
+    engine: &windows::Media::Ocr::OcrEngine,
+    bitmap: &windows::Graphics::Imaging::SoftwareBitmap,
+) -> Result<Vec<ReadLine>> {
+    let lines = engine
+        .RecognizeAsync(bitmap)
+        .and_then(|op| op.join())
+        .and_then(|res| res.Lines())
+        .map_err(|e| ExoError::InvalidInput(format!("Windows.Media.Ocr failed: {e}")))?;
+    let mut out = Vec::new();
+    for line in lines {
+        let Ok(words) = line.Words() else {
+            continue;
+        };
+        let mut found = ReadLine {
+            text: line.Text().map(|t| t.to_string_lossy()).unwrap_or_default(),
+            x0: f64::INFINITY,
+            y0: f64::INFINITY,
+            x1: f64::NEG_INFINITY,
+            y1: f64::NEG_INFINITY,
+        };
+        for r in words.into_iter().filter_map(|w| w.BoundingRect().ok()) {
+            let (x, y) = (f64::from(r.X), f64::from(r.Y));
+            found.x0 = found.x0.min(x);
+            found.y0 = found.y0.min(y);
+            found.x1 = found.x1.max(x + f64::from(r.Width));
+            found.y1 = found.y1.max(y + f64::from(r.Height));
+        }
+        if found.x1 > found.x0 && found.y1 > found.y0 {
+            out.push(found);
+        }
+    }
+    Ok(out)
+}
+
 /// Captures a window or primary monitor and runs native OCR (`Windows.Media.Ocr` or Linux `tesseract`),
-/// caching `#o1..#oN`.
-pub fn observe_screen_ocr(window_title: Option<&str>, limit: usize) -> Result<OcrObserveReport> {
-    crate::platform::current_backend().run_ocr(window_title, limit)
+/// caching `#o1..#oN`. `lang` is `es`, `en`, `es,en`...; without it, what there is of both.
+pub fn observe_screen_ocr(
+    window_title: Option<&str>,
+    lang: Option<&str>,
+    limit: usize,
+) -> Result<OcrObserveReport> {
+    crate::platform::current_backend().run_ocr(window_title, lang, limit)
 }
 
 pub fn lookup_cached_ocr_target(ref_id: &str) -> Option<OcrTarget> {
@@ -437,7 +675,7 @@ pub fn find_ocr_text_target(
     {
         return Ok(Some(hit));
     }
-    let rep = observe_screen_ocr(window_title, 200)?;
+    let rep = observe_screen_ocr(window_title, None, MAX_OCR_LINES)?;
     Ok(match_text_in_targets(&rep.targets, q))
 }
 
@@ -520,5 +758,102 @@ mod tests {
         // Completely black window must NOT trigger false positive
         let blank = RgbaImage::from_pixel(1250, 1000, Rgba([0, 0, 0, 255]));
         assert_eq!(detect_dpi_shrunk_window_content(&blank, 1.25), None);
+    }
+
+    fn tags(list: &[&str]) -> Vec<String> {
+        list.iter().map(ToString::to_string).collect()
+    }
+
+    #[test]
+    fn reads_with_the_installed_languages_spanish_first() {
+        let pick = |installed: &[&str], user, asked| {
+            let (chosen, missing) = choose_languages(&tags(installed), user, asked);
+            (chosen.join("+"), missing.join("+"))
+        };
+        let said = |a: &str, b: &str| (a.to_string(), b.to_string());
+        let both = ["en-US", "es-ES", "es-MX"];
+        assert_eq!(pick(&both, Some("en-US"), None), said("es-ES+en-US", ""));
+        // The variant of the user is preferred.
+        assert_eq!(pick(&both, Some("es-MX"), None), said("es-MX+en-US", ""));
+        assert_eq!(pick(&both, None, Some("en")), said("en-US", ""));
+        assert_eq!(pick(&both, None, Some("en,es-MX")), said("en-US+es-MX", ""));
+        assert_eq!(pick(&both, None, Some("auto")), said("es-ES+en-US", ""));
+        // Only English installed: it is used, and it says what is missing.
+        assert_eq!(pick(&["en-US"], Some("en-US"), None), said("en-US", "es"));
+        assert_eq!(pick(&["en-US"], Some("en-US"), Some("es")), said("", "es"));
+        // The language of the user comes first, whatever it is.
+        assert_eq!(
+            pick(&["pt-BR", "en-US"], Some("pt-BR"), None),
+            said("pt-BR+en-US", "es")
+        );
+        assert_eq!(pick(&["ja"], None, None), said("ja", "es+en"));
+        assert!(install_hint("es").contains("Language.OCR~~~es-MX~0.0.1.0"));
+    }
+
+    #[test]
+    fn two_languages_add_up_without_repeating() {
+        let at = |text: &str, x: f64, y: f64, w: f64| ReadLine {
+            text: text.to_string(),
+            x0: x,
+            y0: y,
+            x1: x + w,
+            y1: y + 20.0,
+        };
+        let spanish = vec![
+            at("Configuración", 10.0, 10.0, 200.0),
+            at("Año", 10.0, 90.0, 50.0),
+        ];
+        let english = vec![
+            at("Configuracion", 11.0, 11.0, 198.0),
+            at("Settings", 10.0, 50.0, 100.0),
+            at("Ano", 10.0, 91.0, 48.0),
+        ];
+        let all = merge_lines(spanish, english);
+        let texts: Vec<&str> = all.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(texts, ["Configuración", "Settings", "Año"]);
+    }
+
+    #[test]
+    fn compact_text_is_never_cut_inside_a_line() {
+        let targets: Vec<OcrTarget> = (1..=200)
+            .map(|n| OcrTarget {
+                ref_id: format!("o{n}"),
+                index: n,
+                text: format!("Línea \"{n}\" con ñ y acentuación"),
+                x: 100,
+                y: n as i32 * 20,
+                w: 300,
+                h: 18,
+                center_x: 250,
+                center_y: n as i32 * 20 + 9,
+                norm_x: 130,
+                norm_y: 40,
+            })
+            .collect();
+        let (first, given, next) = compact_lines(&targets, 0, MAX_OCR_LINES, 2_200);
+        assert!(first.len() <= 2_200);
+        assert!(first.starts_with("#o1 \"Línea '1' con ñ y acentuación\" @250,29\n#o2 "));
+        assert_eq!((next, first.lines().count()), (Some(given), given));
+
+        // Going on gives every line, whole and once.
+        let (mut at, mut all) = (0, Vec::new());
+        loop {
+            let (text, _, next) = compact_lines(&targets, at, MAX_OCR_LINES, 2_200);
+            all.extend(text.lines().map(ToString::to_string));
+            match next {
+                Some(next) => at = next,
+                None => break,
+            }
+        }
+        let whole: Vec<String> = targets.iter().map(OcrTarget::line).collect();
+        assert_eq!(all, whole);
+        // The same lines, as they were sent until now, were several times larger.
+        let old = serde_json::to_string(&targets[..given]).expect("json");
+        assert!(old.len() > first.len() * 3, "{} {}", old.len(), first.len());
+
+        // A line longer than the room is given all the same.
+        let (one, given, next) = compact_lines(&targets, 5, MAX_OCR_LINES, 10);
+        assert_eq!((one, given, next), (targets[5].line(), 1, Some(6)));
+        assert_eq!(compact_lines(&[], 0, 80, 100), (String::new(), 0, None));
     }
 }

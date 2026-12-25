@@ -1,3 +1,4 @@
+use exo_core::base64;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -98,29 +99,37 @@ pub(crate) fn trim_working_set_if_windows() {
 #[cfg(not(windows))]
 pub(crate) fn trim_working_set_if_windows() {}
 
-/// Pure-Rust RFC 4648 Base64 encoder (zero extra dependencies) for native MCP `type: "image"` blocks.
-pub fn encode_base64(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
-        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+/// The same picture (PNG or JPEG in base64) as a JPEG whose base64 is not longer than
+/// `max_chars`: as large as fits. That is some 400 pixels for a screen full of text, where the
+/// layout can be seen but not read, and 640 for a render.
+pub fn thumbnail_base64(data_b64: &str, max_chars: usize) -> Option<String> {
+    let bytes = base64::decode(data_b64)?;
+    let full = xcap::image::load_from_memory(&bytes).ok()?.to_rgb8();
+    drop(bytes);
+    for side in [640u32, 560, 480, 400, 320, 240, 160, 96, 48] {
+        let small = if full.width().max(full.height()) > side {
+            let scale = f64::from(side) / f64::from(full.width().max(full.height()));
+            let fit = |n: u32| ((f64::from(n) * scale).round() as u32).max(1);
+            imageops::thumbnail(&full, fit(full.width()), fit(full.height()))
         } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(TABLE[(triple & 0x3F) as usize] as char);
-        } else {
-            out.push('=');
+            full.clone()
+        };
+        for quality in [70, 55, 42, 30] {
+            let mut jpeg = Vec::new();
+            JpegEncoder::new_with_quality(&mut jpeg, quality)
+                .encode(
+                    small.as_raw(),
+                    small.width(),
+                    small.height(),
+                    ColorType::Rgb8.into(),
+                )
+                .ok()?;
+            if jpeg.len().div_ceil(3) * 4 <= max_chars {
+                return Some(base64::encode(&jpeg));
+            }
         }
     }
-    out
+    None
 }
 
 fn encode_fast_inline_png(img: &RgbaImage, max_width: u32) -> Option<(String, usize)> {
@@ -154,7 +163,7 @@ fn encode_fast_inline_png(img: &RgbaImage, max_width: u32) -> Option<(String, us
         .write_image(&rgb, src.width(), src.height(), ColorType::Rgb8.into())
         .ok()?;
     let byte_len = png_bytes.len();
-    Some((encode_base64(&png_bytes), byte_len))
+    Some((base64::encode(&png_bytes), byte_len))
 }
 
 fn encode_rgb8_jpeg_bytes(img: &RgbaImage, max_width: u32, quality: u8) -> Option<Vec<u8>> {
@@ -196,7 +205,7 @@ pub fn encode_fast_inline_jpeg(
 ) -> Option<(String, usize)> {
     let jpg_bytes = encode_rgb8_jpeg_bytes(img, max_width, quality)?;
     let byte_len = jpg_bytes.len();
-    Some((encode_base64(&jpg_bytes), byte_len))
+    Some((base64::encode(&jpg_bytes), byte_len))
 }
 
 /// Captures a raw in-memory `RgbaImage` of a target window or primary monitor without disk I/O.
@@ -317,7 +326,7 @@ pub fn stitch_2x2_contact_grid_jpeg(
 
     let jpg_bytes = encode_rgb8_jpeg_bytes(&canvas, grid_w, 80)?;
     let byte_len = jpg_bytes.len();
-    Some((encode_base64(&jpg_bytes), byte_len, grid_w, grid_h))
+    Some((base64::encode(&jpg_bytes), byte_len, grid_w, grid_h))
 }
 
 /// Computes a fast 64-bit difference hash (dHash, 9x8 luminance grid) directly over
@@ -637,7 +646,7 @@ pub fn capture_screen_with_options(
             if should_inline {
                 let len = jpg_bytes.len();
                 (
-                    Some(encode_base64(&jpg_bytes)),
+                    Some(base64::encode(&jpg_bytes)),
                     Some(len),
                     Some("image/jpeg"),
                 )
@@ -775,5 +784,42 @@ pub fn wait_for_visual_settle(max_wait_ms: u64, settle_ms: u64) -> VisualSettleR
         change_detected_ms,
         elapsed_ms: started.elapsed().as_millis() as u64,
         final_dhash_hex: format_dhash(last_hash),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_thumbnail_always_fits_and_keeps_the_shape() {
+        // Noise is the hardest picture there is to compress.
+        let mut seed = 7u32;
+        let noise = RgbaImage::from_fn(1280, 720, |_, _| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let [r, g, b, _] = seed.to_be_bytes();
+            Rgba([r, g, b, 255])
+        });
+        // And something like a window: flat areas with thin lines.
+        let window = RgbaImage::from_fn(1920, 1080, |x, y| {
+            let line = y % 24 == 0 || (y % 24 < 14 && x % 11 == 0);
+            Rgba(if line {
+                [40, 40, 60, 255]
+            } else {
+                [245, 245, 248, 255]
+            })
+        });
+        for (img, at_least) in [(noise, 96), (window, 240)] {
+            let (png, _) = encode_fast_inline_png(&img, 1920).expect("png");
+            let thumb = thumbnail_base64(&png, 12_000).expect("thumbnail");
+            assert!(thumb.len() <= 12_000, "{}", thumb.len());
+            let jpeg = base64::decode(&thumb).expect("base64");
+            assert_eq!(&jpeg[..2], [0xFF, 0xD8]);
+            let small = xcap::image::load_from_memory(&jpeg).expect("picture");
+            assert!(small.width() >= at_least, "{} wide", small.width());
+            let ratio = f64::from(small.width()) / f64::from(small.height());
+            assert!((ratio - 16.0 / 9.0).abs() < 0.05, "{ratio}");
+        }
+        assert!(thumbnail_base64("AAAA", 12_000).is_none());
     }
 }

@@ -75,8 +75,13 @@ impl PlatformBackend for WindowsBackend {
         capture_screen_with_options(paths, opts)
     }
 
-    fn run_ocr(&self, window_title: Option<&str>, limit: usize) -> Result<OcrObserveReport> {
-        observe_screen_ocr_win32(window_title, limit)
+    fn run_ocr(
+        &self,
+        window_title: Option<&str>,
+        lang: Option<&str>,
+        limit: usize,
+    ) -> Result<OcrObserveReport> {
+        observe_screen_ocr_win32(window_title, lang, limit)
     }
 
     fn poll_killswitch(&self, kill_switch: &KillSwitch) -> bool {
