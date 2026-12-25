@@ -3,7 +3,9 @@
 //! `ast-grep`, `codebase-memory-mcp`), CRLF-safe transactional editing (`edit_tx`), RAM-guarded gates,
 //! and iterative 3D Blender sculpting (`studio3d`).
 
+mod cbm;
 pub mod condense;
+pub mod context_pack;
 pub mod diagnostics;
 pub mod diff;
 pub mod edit_tx;
@@ -13,6 +15,7 @@ pub mod format;
 pub mod graph;
 pub mod guard;
 pub mod lsp;
+pub mod lsp_host;
 pub mod oracles;
 pub mod parser;
 pub mod patch;
@@ -20,6 +23,7 @@ pub mod read;
 pub mod solve;
 pub mod studio3d;
 pub mod tools;
+mod tree_view;
 pub mod verify;
 
 pub fn crate_ready() -> String {
@@ -41,6 +45,46 @@ mod tests {
     };
     use crate::parser::{extract_file_skeleton_from_source, validate_js_ts_syntax};
     use crate::tools::{code_ast_rewrite, code_search};
+
+    #[test]
+    fn the_tests_of_a_crate_depend_on_the_files_they_import() {
+        let root = std::env::temp_dir().join(format!("tca_rust_graph_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("src")).expect("src");
+        fs::create_dir_all(root.join("tests")).expect("tests");
+        let write = |rel: &str, text: &str| fs::write(root.join(rel), text).expect("write");
+        write("Cargo.toml", "[package]\nname = \"my-shop\"\n");
+        write("src/lib.rs", "pub mod a;\npub mod b;\npub mod c;\n");
+        write("src/a.rs", "pub fn a() {}\n");
+        write("src/b.rs", "pub fn b() {}\n");
+        write(
+            "src/c.rs",
+            "use crate::{\n    a::a as first, // why\n    b::{b},\n};\npub fn c() { first(); b() }\n",
+        );
+        write("tests/t.rs", "use my_shop::{a::a, c::c};\n");
+        let used_by = |file: &str| match analyze_impact_cached(&root, file, None).expect("impact") {
+            ImpactOutput::File {
+                direct_callers,
+                direct_tests,
+                transitive_tests,
+                ..
+            } => [direct_callers, direct_tests, transitive_tests].concat(),
+            ImpactOutput::Symbol { .. } => Vec::new(),
+        };
+        for (file, by) in [
+            ("src/a.rs", "src/c.rs"),
+            ("src/a.rs", "tests/t.rs"),
+            ("src/b.rs", "src/c.rs"),
+            ("src/b.rs", "tests/t.rs"),
+        ] {
+            assert!(
+                used_by(file).iter().any(|f| f == by),
+                "{file}: {:?}",
+                used_by(file)
+            );
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn oxc_and_python_extractors_parse_directives_imports_and_symbols() {
@@ -657,7 +701,7 @@ export function renderCard(props: SampleProps): string {
             end_line: 3,
             ..ReadSpec::default()
         };
-        let (slice, _) = read_many(&work, &[spec]);
+        let (slice, _) = read_many(&work, None, &[spec]);
         assert!(slice.contains(" 2-3/3 ") && slice.contains("\nline2 = 'beta'\n"));
 
         let tree = list_directory_tree(&work, ".", 3, 50).expect("tree");

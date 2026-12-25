@@ -321,6 +321,7 @@ pub fn create_checkpoint(
     Ok(manifest)
 }
 
+/// Those of every project.
 pub fn list_checkpoints(paths: &ControlPaths) -> Result<Vec<CheckpointSummary>> {
     if !paths.checkpoints_dir.exists() {
         return Ok(Vec::new());
@@ -344,6 +345,27 @@ pub fn list_checkpoints(paths: &ControlPaths) -> Result<Vec<CheckpointSummary>> 
     }
     out.sort_by(|a, b| b.id.cmp(&a.id));
     Ok(out)
+}
+
+/// The same folder gives the same key however its path is written.
+fn project_key(path: &Path) -> String {
+    let abs = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let raw = abs.to_string_lossy();
+    let key = raw.strip_prefix(r"\\?\").unwrap_or(&raw).replace('\\', "/");
+    let key = key.trim_end_matches('/');
+    if cfg!(windows) {
+        key.to_lowercase()
+    } else {
+        key.to_string()
+    }
+}
+
+/// Only the checkpoints of one project, never those of another or of a folder inside it.
+pub fn list_checkpoints_of(paths: &ControlPaths, project: &Path) -> Result<Vec<CheckpointSummary>> {
+    let wanted = project_key(project);
+    let mut found = list_checkpoints(paths)?;
+    found.retain(|c| project_key(Path::new(&c.base_dir)) == wanted);
+    Ok(found)
 }
 
 pub fn load_checkpoint_manifest(paths: &ControlPaths, id: &str) -> Result<CheckpointManifest> {
@@ -481,6 +503,35 @@ fn restore_entries(paths: &ControlPaths, id: &str, only_explicit: bool) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_project_lists_only_its_own_checkpoints() {
+        let tmp = std::env::temp_dir().join(format!("tca_cp_ws_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let paths = ControlPaths::from_root(tmp.join("control"));
+        // One name is the start of the other, and one folder is inside the other.
+        let (app, app2, inner) = (tmp.join("App"), tmp.join("App2"), tmp.join("App/inner"));
+        for dir in [&app, &app2, &inner] {
+            fs::create_dir_all(dir).expect("dir");
+            fs::write(dir.join("a.txt"), "x").expect("file");
+            create_checkpoint(&paths, dir, "snap", &["a.txt".to_string()]).expect("create");
+        }
+        assert_eq!(list_checkpoints(&paths).expect("all").len(), 3);
+        for dir in [&app, &app2, &inner] {
+            let own = list_checkpoints_of(&paths, dir).expect("own");
+            assert_eq!(own.len(), 1, "{}", dir.display());
+            assert_eq!(project_key(Path::new(&own[0].base_dir)), project_key(dir));
+        }
+        // The same project, written in other ways.
+        let slash = PathBuf::from(format!("{}/", app.to_string_lossy().replace('\\', "/")));
+        assert_eq!(list_checkpoints_of(&paths, &slash).expect("slash").len(), 1);
+        if cfg!(windows) {
+            let upper = PathBuf::from(app.to_string_lossy().to_uppercase());
+            assert_eq!(list_checkpoints_of(&paths, &upper).expect("upper").len(), 1);
+        }
+        assert!(list_checkpoints_of(&paths, &tmp).expect("other").is_empty());
+        let _ = fs::remove_dir_all(&tmp);
+    }
 
     #[test]
     fn checkpoint_create_verify_sha_and_restore_skips_secrets() {

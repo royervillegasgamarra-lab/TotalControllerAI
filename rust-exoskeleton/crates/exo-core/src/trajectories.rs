@@ -17,6 +17,7 @@ use sha2::{Digest, Sha256};
 use crate::Result;
 use crate::config::{ControlPaths, RING_BUFFER_KEEP_FRACTION, RING_BUFFER_MAX_BYTES};
 use crate::memory::upsert_graph_knowledge;
+use crate::shelf;
 
 pub const MAX_COMPILED_MACROS: usize = 32;
 pub const RECOVERY_WINDOW_MS: u64 = 120_000;
@@ -62,7 +63,9 @@ pub struct CallMetrics {
 pub fn phase_of(canonical_tool: &str) -> &'static str {
     match canonical_tool {
         "tca_orient" | "tca_code_map" | "tca_code_localize" | "tca_code_search"
-        | "tca_code_impact" | "tca_code_lsp" | "tca_code_cbm_query" => "understand",
+        | "tca_code_impact" | "tca_context_pack" | "tca_code_lsp" | "tca_code_cbm_query" => {
+            "understand"
+        }
         "tca_code_edit_tx" | "tca_code_ast_rewrite" | "tca_checkpoint" => "edit",
         "tca_code_verify" => "verify",
         "tca_batch" | "tca_solve" | "tca_sys_and_memory" => "execute",
@@ -206,12 +209,7 @@ fn is_homogeneous_steps(steps: &[String]) -> bool {
 }
 
 pub fn load_compiled_macros(paths: &ControlPaths) -> Result<Vec<CompiledMacro>> {
-    let p = compiled_macros_path(paths);
-    if !p.exists() {
-        return Ok(Vec::new());
-    }
-    let raw = fs::read_to_string(&p)?;
-    let parsed: Vec<CompiledMacro> = serde_json::from_str(&raw).unwrap_or_default();
+    let parsed: Vec<CompiledMacro> = shelf::read(&compiled_macros_path(paths))?.unwrap_or_default();
     Ok(parsed
         .into_iter()
         .filter(|m| !is_homogeneous_steps(&m.steps))
@@ -219,18 +217,7 @@ pub fn load_compiled_macros(paths: &ControlPaths) -> Result<Vec<CompiledMacro>> 
 }
 
 fn save_compiled_macros(paths: &ControlPaths, macros: &[CompiledMacro]) -> Result<()> {
-    fs::create_dir_all(&paths.memory_dir)?;
-    let p = compiled_macros_path(paths);
-    let tmp = paths
-        .memory_dir
-        .join(format!(".compiled-macros.{}.tmp", std::process::id()));
-    let raw = serde_json::to_string_pretty(macros)?;
-    fs::write(&tmp, &raw)?;
-    if fs::rename(&tmp, &p).is_err() {
-        fs::copy(&tmp, &p)?;
-        let _ = fs::remove_file(&tmp);
-    }
-    Ok(())
+    shelf::write(&compiled_macros_path(paths), macros)
 }
 
 /// Registers or refreshes a declarative compiled macro in `memory/compiled-macros.json`,
@@ -246,6 +233,7 @@ pub fn upsert_compiled_macro(
             "Skipping trivial single-tool homogeneous macro sequence".to_string(),
         ));
     }
+    let _own = shelf::hold(&paths.memory_dir)?;
     let mut list = load_compiled_macros(paths)?;
     let now = Utc::now().to_rfc3339();
     let id = macro_id_for_sequence(ws, steps);
@@ -341,10 +329,8 @@ impl MicroReflector {
         let mut upserted_recovery_edge = false;
         if let Some(prev) = self.last_failure.take() {
             let within_window = now_ms.saturating_sub(prev.at_unix_ms) <= RECOVERY_WINDOW_MS;
-            let same_scope = prev.ws.eq_ignore_ascii_case(&ws_key)
-                || (!prev.target.is_empty()
-                    && !target_clean.is_empty()
-                    && prev.target.eq_ignore_ascii_case(&target_clean));
+            // A file with the same name in another project is another file.
+            let same_scope = prev.ws.eq_ignore_ascii_case(&ws_key);
             if within_window && same_scope {
                 let rec_label = if target_clean.is_empty() {
                     tool.to_string()
@@ -365,6 +351,7 @@ impl MicroReflector {
                 ];
                 if upsert_graph_knowledge(
                     paths,
+                    Some(ws_key.as_str()).filter(|ws| *ws != "default"),
                     &fail_id,
                     "recovery",
                     &summary,
@@ -535,6 +522,12 @@ impl TrajectoryLedger {
             }
         }
         let n = WRITE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        if n.is_multiple_of(32)
+            && let Ok(mut guard) = ledger_append_handle().lock()
+        {
+            // Opened again: another server may have put a shorter file in its place.
+            *guard = None;
+        }
         if max_bytes < 64 * 1024 || n.is_multiple_of(32) {
             Self::rotate_if_needed(paths, max_bytes)
         } else {
@@ -552,6 +545,11 @@ impl TrajectoryLedger {
         };
         let bytes_before = meta.len();
         if bytes_before <= max_bytes {
+            return Ok(None);
+        }
+        let _own = shelf::hold(&paths.memory_dir)?;
+        // The server of the other AI may have done it while this one waited.
+        if fs::metadata(&path).map_or(0, |m| m.len()) <= max_bytes {
             return Ok(None);
         }
         if let Ok(mut guard) = ledger_append_handle().lock() {
@@ -664,14 +662,7 @@ impl TrajectoryLedger {
             kept_buf.push_str(line);
             kept_buf.push('\n');
         }
-        let tmp_path = paths
-            .memory_dir
-            .join(format!(".trajectories.{}.tmp", std::process::id()));
-        fs::write(&tmp_path, kept_buf.as_bytes())?;
-        if fs::rename(&tmp_path, &path).is_err() {
-            fs::copy(&tmp_path, &path)?;
-            let _ = fs::remove_file(&tmp_path);
-        }
+        shelf::write_text(&path, &kept_buf)?;
 
         let bytes_after = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         Ok(Some(RotationReport {
@@ -696,18 +687,7 @@ impl TrajectoryLedger {
         paths: &ControlPaths,
         stats: &BTreeMap<String, ToolStatEntry>,
     ) -> Result<()> {
-        fs::create_dir_all(&paths.memory_dir)?;
-        let p = Self::stats_path(paths);
-        let tmp = paths
-            .memory_dir
-            .join(format!(".tool-stats.{}.tmp", std::process::id()));
-        let raw = serde_json::to_string_pretty(stats)?;
-        fs::write(&tmp, &raw)?;
-        if fs::rename(&tmp, &p).is_err() {
-            fs::copy(&tmp, &p)?;
-            let _ = fs::remove_file(&tmp);
-        }
-        Ok(())
+        shelf::write(&Self::stats_path(paths), stats)
     }
 
     pub fn read_recent(paths: &ControlPaths, limit: usize) -> Vec<TrajectoryRecord> {
@@ -858,7 +838,7 @@ mod tests {
         assert!(r2.upserted_recovery_edge);
         assert_eq!(r2.recovered_by.as_deref(), Some("tca_code_map(src/lib.rs)"));
 
-        let kg = query_knowledge_graph(&paths, "recovered_by", 10).expect("kg query");
+        let kg = query_knowledge_graph(&paths, None, "recovered_by", 10).expect("kg query");
         assert!(
             kg.related_edges
                 .iter()

@@ -1,16 +1,21 @@
 //! Core governance, workspaces, privacy guards, SHA-256 checkpoints, episodic memory, and Six Clocks telemetry.
 
+pub mod admission;
 pub mod audit;
+pub mod base64;
 pub mod checkpoint;
 pub mod config;
 pub mod git_info;
 pub mod governance;
 pub mod memory;
+pub mod place;
 pub mod policy;
 pub mod privacy;
 pub mod proc;
 pub mod results;
 pub mod risk;
+pub mod settings;
+pub mod shelf;
 pub mod task;
 pub mod telemetry;
 pub mod trajectories;

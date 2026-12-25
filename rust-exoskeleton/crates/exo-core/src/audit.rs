@@ -50,7 +50,7 @@ pub struct Entry<'a> {
 }
 
 fn path(paths: &ControlPaths) -> std::path::PathBuf {
-    paths.control_root.join("audit").join("actions.jsonl")
+    paths.state_root.join("audit").join("actions.jsonl")
 }
 
 fn last_hash(file: &mut File) -> Result<String> {

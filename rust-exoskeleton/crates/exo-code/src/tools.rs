@@ -100,6 +100,9 @@ pub struct CbmQueryReport {
     pub workspace: String,
     pub tool: String,
     pub index_freshness: &'static str,
+    /// Why the answer is from the engine and not from the index.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instead: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub head_sha: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -719,6 +722,7 @@ pub fn code_ast_rewrite(
 /// and disallowing mutating or background-indexing RPCs.
 pub fn query_codebase_memory(
     workspace: &Workspace,
+    cache_dir: Option<&Path>,
     tool_name: &str,
     json_args: Option<&Value>,
 ) -> Result<CbmQueryReport> {
@@ -730,12 +734,23 @@ pub fn query_codebase_memory(
         )));
     }
 
+    match ask_codebase_memory(workspace, tool, json_args) {
+        Err(ExoError::Cancelled) => Err(ExoError::Cancelled),
+        // Not installed, or it does not work today: the engine knows the same project by itself.
+        Err(why) => crate::cbm::answer(workspace, cache_dir, tool, json_args, &why.to_string()),
+        found => found,
+    }
+}
+
+fn ask_codebase_memory(
+    workspace: &Workspace,
+    tool: &str,
+    json_args: Option<&Value>,
+) -> Result<CbmQueryReport> {
     let tools = discover_external_tools();
-    let cbm_bin = tools.codebase_memory_mcp.ok_or_else(|| {
-        ExoError::NotFound(
-            "codebase-memory-mcp not found in PATH or TOTALCONTROLLER_CBM_BIN".to_string(),
-        )
-    })?;
+    let cbm_bin = tools
+        .codebase_memory_mcp
+        .ok_or_else(|| ExoError::NotFound("codebase-memory-mcp is not installed".to_string()))?;
 
     let repo = Path::new(&workspace.path);
     let head_sha = run_git(repo, &["rev-parse", "HEAD"]);
@@ -763,7 +778,7 @@ pub fn query_codebase_memory(
         _ => "DERIVED_UNVERIFIED",
     };
 
-    let _heavy_guard = HeavyTaskLock::acquire(30_000)?;
+    let _heavy_guard = HeavyTaskLock::acquire(std::time::Duration::from_secs(30))?;
 
     let args_str = json_args
         .map(|v| serde_json::to_string(v).unwrap_or_else(|_| "{}".to_string()))
@@ -804,6 +819,7 @@ pub fn query_codebase_memory(
         workspace: workspace.id.clone(),
         tool: tool.to_string(),
         index_freshness,
+        instead: None,
         head_sha,
         indexed_sha,
         data: parsed,

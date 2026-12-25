@@ -860,6 +860,39 @@ fn find_rust_item_end_line(start_idx: usize, brace_stats: &[(i32, i32, bool)]) -
     start_idx + 1
 }
 
+/// `a::{b, c::{d, e as f}}` as `a::b`, `a::c::d` and `a::c::e`.
+fn expand_use(tree: &str, out: &mut Vec<String>) {
+    let tree = tree.trim();
+    let Some((prefix, rest)) = tree.split_once('{') else {
+        let path = tree.split(" as ").next().unwrap_or_default().trim();
+        if !path.is_empty() {
+            out.push(path.to_string());
+        }
+        return;
+    };
+    let inside = rest.rfind('}').map_or(rest, |end| &rest[..end]);
+    let (mut depth, mut from) = (0, 0);
+    let parts = inside
+        .char_indices()
+        .chain([(inside.len(), ',')])
+        .filter_map(|(at, c)| {
+            match c {
+                '{' => depth += 1,
+                '}' => depth -= 1,
+                ',' if depth == 0 => {
+                    let part = inside[from..at].trim();
+                    from = (at + 1).min(inside.len());
+                    return Some(part);
+                }
+                _ => {}
+            }
+            None
+        });
+    for part in parts.filter(|p| !p.is_empty()) {
+        expand_use(&format!("{}{part}", prefix.trim()), out);
+    }
+}
+
 fn strip_rust_visibility(trimmed: &str) -> (bool, &str) {
     if let Some(rest) = trimmed.strip_prefix("pub(")
         && let Some((_, after)) = rest.split_once(')')
@@ -888,10 +921,16 @@ fn extract_rust_skeleton(rel_file: String, source: &str) -> FileSkeleton {
         let (exported, body) = strip_rust_visibility(trimmed);
 
         if let Some(rest) = body.strip_prefix("use ") {
-            let clean = rest.trim_end_matches(';').trim();
-            if !clean.is_empty() {
-                imports.push(clean.to_string());
+            // A long list goes on in the lines that follow.
+            let mut whole = rest.to_string();
+            for next in lines_vec.iter().skip(idx + 1).take(200) {
+                if whole.contains(';') {
+                    break;
+                }
+                whole.push_str(next.split("//").next().unwrap_or_default().trim());
             }
+            let whole = whole.split(';').next().unwrap_or_default();
+            expand_use(whole, &mut imports);
             continue;
         }
         if let Some(rest) = body.strip_prefix("mod ") {

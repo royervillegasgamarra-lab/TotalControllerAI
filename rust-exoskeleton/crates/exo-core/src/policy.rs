@@ -21,7 +21,9 @@ pub fn is_read_only_call(canonical_tool: &str, args: &Value) -> bool {
     };
     match canonical_tool {
         "tca_orient" | "tca_code_localize" | "tca_code_map" | "tca_code_impact"
-        | "tca_code_search" | "tca_code_cbm_query" | "tca_screen_observe" => true,
+        | "tca_context_pack" | "tca_code_search" | "tca_code_cbm_query" | "tca_screen_observe" => {
+            true
+        }
         // Only a rename writes, and only when it is told to.
         "tca_code_lsp" => args.get("apply").is_none_or(|v| *v == Value::Bool(false)),
         "tca_loop" => has("action", "next", &["next", "status"]),

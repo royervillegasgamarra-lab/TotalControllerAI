@@ -272,6 +272,7 @@ pub fn run_cmd_with_timeout(
         .stderr(Stdio::from(err_file));
 
     clean_env(&mut cmd);
+    cmd.envs(exo_system::heavy_child_env());
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -411,6 +412,11 @@ fn resolve_python_exe(repo: &Path) -> PathBuf {
     } else {
         PathBuf::from("python")
     }
+}
+
+/// As many compilers as the free memory allows.
+pub(crate) fn cargo_jobs() -> [String; 2] {
+    ["-j".to_string(), exo_system::build_jobs().to_string()]
 }
 
 fn resolve_cargo_exe() -> PathBuf {
@@ -1255,6 +1261,7 @@ pub fn run_falsify_oracle(
     } else {
         opts.timeout_ms
     };
+    let _turn = HeavyTaskLock::acquire_patiently()?;
     let corpus = generate_adversarial_corpus(seed, opts.sample_count);
     let corpus_json = serde_json::to_string(&corpus)?;
 
@@ -1392,6 +1399,7 @@ print(json.dumps({{"falsified": False, "casesTested": tested, "shrinkSteps": 0}}
     {
         let cargo_bin = resolve_cargo_exe();
         let mut args = vec!["test".to_string(), "--lib".to_string()];
+        args.extend(cargo_jobs());
         if let Some(ref filter) = opts.target_expr
             && !filter.trim().is_empty()
         {
@@ -1708,6 +1716,8 @@ pub fn compute_latency_percentiles(samples_us: &[f64]) -> Option<BenchStats> {
 pub fn run_bench_oracle(workspace: &Workspace, opts: &BenchOracleOptions) -> Result<BenchReport> {
     let started = Instant::now();
     let repo = Path::new(&workspace.path);
+    // Also so that nothing else moves the times that are measured.
+    let _turn = HeavyTaskLock::acquire_patiently()?;
     let iterations = opts.iterations.clamp(10, 5_000);
     let warmup = opts.warmup.clamp(5, 500);
     let timeout_ms = if opts.timeout_ms == 0 {
@@ -2558,7 +2568,7 @@ pub fn run_mutation_oracle(
         )));
     }
 
-    let _lock = HeavyTaskLock::acquire(60_000);
+    let _turn = HeavyTaskLock::acquire_patiently()?;
 
     let is_rust = is_supported_rust(&target_abs);
     let timeout_ms = if opts.timeout_ms == 0 {
@@ -2576,6 +2586,7 @@ pub fn run_mutation_oracle(
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         let mut args = vec!["test".to_string()];
+        args.extend(cargo_jobs());
         let suites = if let Some(ref f) = filter {
             args.push(f.clone());
             vec![format!("cargo test {f}")]
@@ -2813,6 +2824,11 @@ pub fn run_governed_command(
         timeout_ms.clamp(1_000, 60_000)
     };
     let (program, args, shell_name) = shell_invocation(cmd_clean, shell);
+    // A build is a build, whoever starts it.
+    let _turn = cmd_clean
+        .contains("cargo ")
+        .then(HeavyTaskLock::acquire_patiently)
+        .transpose()?;
     let out = run_cmd_with_timeout(&program, &args, cwd, cap_ms);
     let mut report = CommandExecReport {
         ok: out.ok,

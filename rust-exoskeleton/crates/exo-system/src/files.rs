@@ -31,7 +31,7 @@ pub struct FileChange {
 }
 
 fn journal(paths: &ControlPaths) -> PathBuf {
-    paths.control_root.join("audit").join("files.jsonl")
+    paths.state_root.join("audit").join("files.jsonl")
 }
 
 fn note(paths: &ControlPaths, change: &FileChange) -> Result<()> {
